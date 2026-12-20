@@ -186,6 +186,8 @@ pub enum PlaylistPrompt {
     Rename(String),
     Export(String),
     Import,
+    /// Set the YoutubeMusicDiscordBot data folder.
+    BotDir,
 }
 
 pub struct Prompt {
@@ -369,6 +371,8 @@ pub struct App {
     pub theme_mode: String,
     pub theme_preset: String,
     pub lyrics_online: bool,
+    /// YoutubeMusicDiscordBot's data folder (playlist_cache.json lives here).
+    pub bot_data_dir: String,
     theme_name: String,
     theme_checked: Instant,
 
@@ -441,6 +445,7 @@ impl App {
             theme_mode: cfg.theme_mode.clone(),
             theme_preset: cfg.theme_preset.clone(),
             lyrics_online: cfg.lyrics_online,
+            bot_data_dir: cfg.bot_data_dir.clone(),
             theme_name: crate::theme::read_current_theme_name(),
             theme_checked: Instant::now(),
             mpris_tx,
@@ -1490,6 +1495,52 @@ impl App {
             }
             PlaylistPrompt::Export(name) => self.export_playlist(&name, &text),
             PlaylistPrompt::Import => self.import_playlist(&text),
+            PlaylistPrompt::BotDir => self.set_bot_data_dir(&text),
+        }
+    }
+
+    pub fn set_bot_data_dir(&mut self, path: &str) {
+        let path = path.trim();
+        if path.is_empty() {
+            self.error("The Discord bot data folder can't be empty");
+            return;
+        }
+        self.bot_data_dir = path.to_string();
+        self.save_config();
+        self.info(format!(
+            "Discord bot data folder: {}",
+            crate::config::expand_tilde(&self.bot_data_dir).display()
+        ));
+    }
+
+    /// Replaces the YoutubeMusicDiscordBot's saved queue with a playlist.
+    pub fn export_playlist_to_bot(&mut self, name: &str) {
+        let paths = crate::persist::get(|db| db.playlists.get(name).cloned().unwrap_or_default());
+        let tracks: Vec<&Track> = self.by_paths(&paths).into_iter().filter_map(|i| self.tracks.get(i)).collect();
+        let dir = crate::config::expand_tilde(&self.bot_data_dir);
+        match crate::bot_exchange::export_playlist(&dir, name, &tracks) {
+            Ok(report) if report.skipped > 0 => self.info(format!(
+                "Sent “{name}” to Discord bot: {} songs ({} skipped: no YouTube id)",
+                report.written, report.skipped
+            )),
+            Ok(report) => self.info(format!("Sent “{name}” to Discord bot: {} songs", report.written)),
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Imports the YoutubeMusicDiscordBot's saved queue as a playlist.
+    pub fn import_playlist_from_bot(&mut self) {
+        if self.import_job.is_some() {
+            self.error("An import is already running");
+            return;
+        }
+        let dir = crate::config::expand_tilde(&self.bot_data_dir);
+        match crate::bot_exchange::read_queue(&dir) {
+            Ok((name, rows)) if !rows.is_empty() => {
+                self.begin_import(name, rows, |r| format!("https://www.youtube.com/watch?v={}", r.id))
+            }
+            Ok(_) => self.error("The Discord bot's queue is empty"),
+            Err(e) => self.error(e),
         }
     }
 
@@ -1747,7 +1798,7 @@ impl App {
 
     // ── Settings ─────────────────────────────────────────────────────────────
 
-    pub const SETTINGS: [&'static str; 4] = ["Theme", "Visualiser", "Online lyrics", "Volume"];
+    pub const SETTINGS: [&'static str; 5] = ["Theme", "Visualiser", "Online lyrics", "Volume", "Bot data folder"];
 
     pub fn settings_value(&self, row: usize) -> String {
         match row {
@@ -1760,7 +1811,8 @@ impl App {
             }
             1 => if self.spectrum_mirrored { "mirrored" } else { "bottom" }.into(),
             2 => if self.lyrics_online { "on (lrclib.net)" } else { "off (local files only)" }.into(),
-            _ => format!("{}%", (self.volume * 100.0).round()),
+            3 => format!("{}%", (self.volume * 100.0).round()),
+            _ => self.bot_data_dir.clone(),
         }
     }
 
@@ -1784,10 +1836,11 @@ impl App {
             }
             1 => self.spectrum_mirrored = !self.spectrum_mirrored,
             2 => self.lyrics_online = !self.lyrics_online,
-            _ => {
+            3 => {
                 self.volume_by(0.05 * dir as f32);
                 return;
             }
+            _ => return,
         }
         self.save_config();
     }
@@ -1803,6 +1856,7 @@ impl App {
         cfg.theme_preset = self.theme_preset.clone();
         cfg.spectrum_style = if self.spectrum_mirrored { "mirrored" } else { "bottom" }.into();
         cfg.lyrics_online = self.lyrics_online;
+        cfg.bot_data_dir = self.bot_data_dir.clone();
         if let Err(e) = crate::persist::save_config(&cfg) {
             self.error(format!("Couldn't save settings: {e}"));
         } else if !self.lyrics_online || cfg.lyrics_online != crate::config::get().lyrics_online {

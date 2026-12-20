@@ -15,6 +15,9 @@ use ratatui::crossterm::execute;
 #[allow(dead_code, unused_imports)]
 #[path = "../audio/mod.rs"]
 mod audio;
+#[allow(dead_code, unused_imports)]
+#[path = "../bot_exchange.rs"]
+mod bot_exchange;
 #[allow(dead_code)]
 #[path = "../config.rs"]
 mod config;

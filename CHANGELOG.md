@@ -4,6 +4,19 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Discord bot playlist exchange** with [YoutubeMusicDiscordBot](https://github.com/CodingTort/YoutubeMusicDiscordBot):
+  send a playlist to the bot's queue (desktop: **Bot** button next to a playlist's export icon; terminal:
+  `b`) and bring the bot's queue back as a playlist (desktop: **Bot** next to the playlist import icon;
+  terminal: `I`), reading and writing its `data/playlist_cache.json`. Songs are matched by YouTube id;
+  local files without one are skipped on export, and songs missing from the library are downloaded on
+  import. The bot's data folder is `bot_data_dir` in `config.toml` (default
+  `~/src/YoutubeMusicDiscordBot/data`) and is editable in Settings / the terminal settings (`Bot data folder`).
+  The bot fork adds matching `/exportqueue` and `/importqueue` commands for the same `youtube_id,title,artist` CSV.
+
 ## [1.4.0] - 2026-12-21
 
 ### Added

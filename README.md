@@ -77,6 +77,10 @@ Japanese music.
   site yt-dlp supports) and download one song, or all of them into a new playlist.
 - **Playlist files**: export a playlist as a tiny CSV of YouTube IDs and import it on another machine.
   Songs you already have are linked, and missing ones are downloaded.
+- **Discord bot playlists**: send a playlist to [YoutubeMusicDiscordBot](https://github.com/CodingTort/YoutubeMusicDiscordBot)'s
+  queue (the **Bot** button next to a playlist; `b` in the terminal client) and bring the bot's queue back
+  as a playlist (the **Bot** import button; `I` in the terminal client), through the bot's
+  `data/playlist_cache.json`. The bot also has `/exportqueue` and `/importqueue` for the same CSV format.
 - Plays MP3, FLAC, OGG, Opus, WAV, AAC, M4A, AIFF and more. Browse by artist, album or genre.
 - Liked songs, play counts, Recently Played and Most Played lists, multi-select and a tag editor.
 - **Deleting songs** (`Delete` or right-click → **Delete song…**; `X` in the terminal client) moves the
@@ -222,8 +226,14 @@ filled in when the last download finishes.
 to `+` to load one: matching songs are linked, and missing ones are downloaded from YouTube one by one.
 The format is `youtube_id,title,artist`, one song per line.
 
-**Settings.** Click the gear icon or press `Ctrl+,` to change the theme, glass panels, corner radius,
-background (colour, gradient, image or blurred album cover), cover size and visualiser style.
+**Discord bot.** If you run [YoutubeMusicDiscordBot](https://github.com/CodingTort/YoutubeMusicDiscordBot) on
+the same machine, point `bot_data_dir` at its `data/` folder (default `~/src/YoutubeMusicDiscordBot/data`;
+also editable under **Discord Bot Data** in Settings). Selecting a playlist and clicking its **Bot** button
+(or pressing `b` in the terminal client) replaces the bot's saved queue with that playlist's songs, matched by
+YouTube id (local files without one are skipped). The **Bot** import button next to the playlist import icon
+(or `I` in the terminal client) brings the bot's saved queue back as a new playlist, downloading songs you
+don't have yet. The bot reads the queue file when it starts; `/importqueue` in the bot does the same thing
+while it is running.
 
 ## Keyboard shortcuts
 
@@ -268,6 +278,7 @@ with 24-bit colour, including SSH apps on phones, and adapts to the size of the 
 | `Esc` / `⌫` | back, clear search | | `R` / `D` | rename / delete playlist |
 | `X` | delete song (3-day backup dump) | | | |
 | `/` | search | | `x` / `i` | export / import playlist (CSV) |
+| `b` / `I` | send playlist to / get queue from Discord bot | | | |
 | `Tab`, `1` `2` `3` | switch pane | | `y` | YouTube search and download |
 | `t` | now-playing view | | `o` / `O` | play on your phone ⇄ this computer / show the phone code |
 | `l` | like | | `e` | edit tags |
@@ -350,6 +361,9 @@ yt_search_results = 15
 
 # Terminal client
 phone_port = 8337                # port of the phone player page
+
+# Discord bot (YoutubeMusicDiscordBot) data folder used for playlist exchange
+bot_data_dir = "~/src/YoutubeMusicDiscordBot/data"
 ```
 
 | Data | Where |

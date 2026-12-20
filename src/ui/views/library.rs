@@ -243,6 +243,11 @@ fn playlist_panel_view(state: &AppState) -> Element<'_, Message> {
         .on_press(Message::ImportPlaylist)
         .style(iced::widget::button::text)
         .padding([3, 6]),
+        // Bring the YoutubeMusicDiscordBot's queue back as a playlist.
+        button(text("Bot").size(11).color(theme::subtext()))
+            .on_press(Message::ImportPlaylistFromBot)
+            .style(iced::widget::button::text)
+            .padding([3, 4]),
         button(
             text(icons::ICON_PLUS)
                 .font(icons::NERD_FONT_MONO)
@@ -291,6 +296,11 @@ fn playlist_panel_view(state: &AppState) -> Element<'_, Message> {
                             .on_press(Message::ExportPlaylist(pl.clone()))
                             .style(iced::widget::button::text)
                             .padding([2, 4]),
+                            // Send this playlist to the YoutubeMusicDiscordBot's queue.
+                            button(text("Bot").size(10).color(theme::subtext()))
+                                .on_press(Message::ExportPlaylistToBot(pl.clone()))
+                                .style(iced::widget::button::text)
+                                .padding([2, 4]),
                             button(
                                 text(icons::ICON_TRASH)
                                     .font(icons::NERD_FONT_MONO)

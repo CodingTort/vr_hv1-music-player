@@ -808,6 +808,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 ("R  D", "rename / delete playlist"),
                 ("X", "delete song (backup dump, 3 days)"),
                 ("x  i", "export / import playlist (CSV)"),
+                ("b  I", "send playlist to / get queue from Discord bot"),
                 ("y", "search & download from YouTube"),
                 ("o  O", "play on phone ⇄ here / phone code"),
                 ("v", "visualiser"),
@@ -956,15 +957,20 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
             f.render_widget(Paragraph::new(Span::styled(fit(&msg, inner.width as usize), style)), Rect::new(inner.x, y, inner.width, 1));
         }
         Modal::Settings(st) => {
-            let r = centered(area, 56, App::SETTINGS.len() as u16 + 4);
+            let r = centered(area, 76, App::SETTINGS.len() as u16 + 4);
             let inner = dialog(f, r, "Settings", p);
+            let w = inner.width as usize;
             let mut lines: Vec<Line> = App::SETTINGS
                 .iter()
                 .enumerate()
                 .map(|(i, label)| {
                     let style = if i == st.cursor { sel } else { Style::default().fg(p.text) };
-                    let value = format!("‹ {} ›", app.settings_value(i));
-                    let gap = (inner.width as usize).saturating_sub(width(label) + width(&value));
+                    let value = if i == 4 {
+                        fit(&app.settings_value(i), w / 2)
+                    } else {
+                        format!("‹ {} ›", app.settings_value(i))
+                    };
+                    let gap = w.saturating_sub(width(label) + width(&value));
                     Line::from(vec![Span::styled(format!("{label}{}", " ".repeat(gap)), style), Span::styled(value, style)])
                 })
                 .collect();

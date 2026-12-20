@@ -18,6 +18,7 @@ pub fn view<'a>(
     corner_radius: f32,
     spectrum_style: &'a str,
     cover_size: f32,
+    bot_data_dir: &'a str,
 ) -> Element<'a, Message> {
     const THEME_MODES: &[&str] = &["auto", "manual"];
     const SPECTRUM_STYLES: &[&str] = &["mirrored", "bottom"];
@@ -127,6 +128,13 @@ pub fn view<'a>(
                     .padding([4, 8]),
             ].spacing(8).align_y(Alignment::Center)
         } else { row![Space::new(Length::Fill, Length::Fixed(0.0))] },
+        row![
+            text("Discord Bot Data").color(theme::text()).size(13).width(Length::Fixed(120.0)),
+            text_input("Path to the bot's data folder...", bot_data_dir)
+                .on_input(Message::SettingsBotDataDirChanged)
+                .style(theme::dialog_input)
+                .width(Length::Fill),
+        ].spacing(12).align_y(Alignment::Center),
         Space::with_height(16),
         row![
             Space::with_width(Length::Fill),

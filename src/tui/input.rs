@@ -95,6 +95,11 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
             let default = format!("{}/", crate::config::get().music_dir.trim_end_matches('/'));
             app.prompt("Import playlist", "Path of a playlist CSV (missing songs are downloaded):", &default, PlaylistPrompt::Import);
         }
+        KeyCode::Char('b') => match target_playlist(app) {
+            Some(name) => app.export_playlist_to_bot(&name),
+            None => app.info("Select a playlist to send it to the Discord bot"),
+        },
+        KeyCode::Char('I') => app.import_playlist_from_bot(),
         KeyCode::Tab => cycle_pane(app, 1),
         KeyCode::BackTab => cycle_pane(app, -1),
         KeyCode::Char('1') => focus(app, Pane::Nav),
@@ -353,6 +358,16 @@ fn modal_key(app: &mut App, key: KeyEvent) {
                 KeyCode::Esc | KeyCode::Char(',') | KeyCode::Char('q') => app.modal = None,
                 KeyCode::Up => st.cursor = st.cursor.saturating_sub(1),
                 KeyCode::Down => st.cursor = (st.cursor + 1).min(App::SETTINGS.len() - 1),
+                KeyCode::Enter | KeyCode::Char(' ') if row == 4 => {
+                    let current = app.bot_data_dir.clone();
+                    app.modal = None;
+                    app.prompt(
+                        "Discord bot data folder",
+                        "Path of the YoutubeMusicDiscordBot data folder (playlist_cache.json):",
+                        &current,
+                        PlaylistPrompt::BotDir,
+                    );
+                }
                 KeyCode::Left => app.change_setting(row, -1),
                 KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => app.change_setting(row, 1),
                 _ => {}

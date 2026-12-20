@@ -1,5 +1,6 @@
 mod app;
 mod audio;
+mod bot_exchange;
 mod config;
 mod cover;
 mod deleted;

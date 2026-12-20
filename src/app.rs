@@ -326,6 +326,10 @@ pub enum Message {
     ExportPlaylistTo(String, Option<PathBuf>),
     ImportPlaylist,
     ImportPlaylistFrom(Option<PathBuf>),
+    /// Send a playlist to the YoutubeMusicDiscordBot's saved queue.
+    ExportPlaylistToBot(String),
+    /// Bring the bot's queue back as a playlist.
+    ImportPlaylistFromBot,
     ImportNext,
     ImportDownloaded(Result<Option<PathBuf>, String>),
     ImportScanned(Vec<Track>),
@@ -374,6 +378,7 @@ pub enum Message {
     SettingsBackgroundImageSelected(Option<std::path::PathBuf>),
     SettingsSpectrumStyleChanged(String),
     SettingsCoverSizeChanged(f32),
+    SettingsBotDataDirChanged(String),
     SettingsApply,
     /// Blurred copy of a track's cover, made off the UI thread.
     /// Blurred copy and rounded-corner copy of a track's cover.
@@ -515,6 +520,8 @@ pub struct AppState {
     pub background_image: Option<String>,
     pub spectrum_style: String,
     pub cover_size: f32,
+    /// YoutubeMusicDiscordBot's data folder (playlist_cache.json lives here).
+    pub bot_data_dir: String,
     pub show_settings: bool,
     /// The playing track's cover, decoded once per track. (`Handle::from_bytes`
     /// gets a new id on every call, so building it in `view` re-decoded the
@@ -668,6 +675,7 @@ impl AppState {
             },
             spectrum_style: cfg.spectrum_style.clone(),
             cover_size: cfg.cover_size.clamp(COVER_MIN, COVER_MAX),
+            bot_data_dir: cfg.bot_data_dir.clone(),
             show_settings: false,
             cover: None,
             blurred_cover: None,
@@ -1001,6 +1009,7 @@ impl AppState {
         cfg.background_image = self.background_image.clone().unwrap_or_default();
         cfg.spectrum_style = self.spectrum_style.clone();
         cfg.cover_size = self.cover_size;
+        cfg.bot_data_dir = self.bot_data_dir.clone();
         let _ = crate::persist::save_config(&cfg);
     }
 
@@ -2215,6 +2224,47 @@ impl AppState {
                 Task::none()
             }
 
+            Message::ExportPlaylistToBot(name) => {
+                let paths = crate::persist::get(|db| db.playlists.get(&name).cloned().unwrap_or_default());
+                let tracks: Vec<&Track> =
+                    paths.iter().filter_map(|p| self.all_tracks.iter().find(|t| &t.path == p)).collect();
+                let dir = crate::config::expand_tilde(&self.bot_data_dir);
+                let note = match crate::bot_exchange::export_playlist(&dir, &name, &tracks) {
+                    Ok(report) if report.skipped > 0 => format!(
+                        "Sent “{name}” to the Discord bot: {} songs ({} skipped: no YouTube id). It loads on the bot's next start.",
+                        report.written, report.skipped
+                    ),
+                    Ok(report) => format!(
+                        "Sent “{name}” to the Discord bot: {} songs. It loads on the bot's next start.",
+                        report.written
+                    ),
+                    Err(e) => e,
+                };
+                self.set_status(note);
+                Task::none()
+            }
+
+            Message::ImportPlaylistFromBot => {
+                if self.import_job.is_some() {
+                    self.set_status("An import is already running".into());
+                    return Task::none();
+                }
+                let dir = crate::config::expand_tilde(&self.bot_data_dir);
+                match crate::bot_exchange::read_queue(&dir) {
+                    Ok((name, rows)) if !rows.is_empty() => {
+                        self.begin_import(name, rows, |r| format!("https://www.youtube.com/watch?v={}", r.id))
+                    }
+                    Ok(_) => {
+                        self.set_status("The Discord bot's queue is empty".into());
+                        Task::none()
+                    }
+                    Err(e) => {
+                        self.set_status(e);
+                        Task::none()
+                    }
+                }
+            }
+
             Message::ImportPlaylist => {
                 if self.import_job.is_some() {
                     self.set_status("An import is already running".into());
@@ -2705,6 +2755,10 @@ impl AppState {
                 self.cover_size = size.clamp(COVER_MIN, COVER_MAX).round();
                 self.refresh_cover()
             }
+            Message::SettingsBotDataDirChanged(path) => {
+                self.bot_data_dir = path;
+                Task::none()
+            }
             Message::CoverBlurred(path, handle, rounded) => {
                 // Ignore a result for a track that is no longer playing.
                 if self.current_track.as_ref().is_some_and(|t| t.path == path) {
@@ -2972,6 +3026,7 @@ impl AppState {
                 self.corner_radius,
                 &self.spectrum_style,
                 self.cover_size,
+                &self.bot_data_dir,
             ));
         }
 

@@ -45,6 +45,9 @@ pub struct Config {
     pub cover_size: f32,
     // Terminal client: port of the phone player page (`o` switches output)
     pub phone_port: u16,
+    // Discord bot (YoutubeMusicDiscordBot): its data folder, whose
+    // playlist_cache.json is the queue exchanged with playlists here
+    pub bot_data_dir: String,
 }
 
 impl Default for Config {
@@ -76,6 +79,7 @@ impl Default for Config {
             spectrum_style: "mirrored".into(),
             cover_size: 240.0,
             phone_port: 8337,
+            bot_data_dir: crate::bot_exchange::DEFAULT_DIR.into(),
         }
     }
 }
@@ -158,7 +162,7 @@ pub fn expand_tilde(path: &str) -> PathBuf {
 
 // ── Config padrão gerada na primeira execução ─────────────────────────────────
 
-const DEFAULT_CONFIG: &str = "# lavanda - configuration file\n# ~/.config/lavanda/config.toml\n\nmusic_dir = \"~/Music\"\nvolume = 0.8\nshuffle = false\nrepeat = false\nlanguage = \"auto\"\nseek_step = 5\nvolume_step = 0.05\nyt_dlp_path = \"yt-dlp\"\nyt_dlp_format = \"mp3\"\nyt_dlp_quality = \"128K\"\nyt_dlp_output = \"%(title)s.%(ext)s\"\nyt_search_results = 15\ntheme_mode = \"auto\"\ntheme_preset = \"lavender\"\nuse_glassmorphism = true\ncorner_radius = 10.0\nbackground_kind = \"none\"\nbackground_color = \"#11111b\"\nbackground_gradient_from = \"#1e1b2e\"\nbackground_gradient_to = \"#0f0e17\"\nbackground_gradient_angle = 135.0\nbackground_image = \"\"\nlyrics_online = true\nspectrum_style = \"mirrored\"\ncover_size = 240.0\nphone_port = 8337\n";
+const DEFAULT_CONFIG: &str = "# lavanda - configuration file\n# ~/.config/lavanda/config.toml\n\nmusic_dir = \"~/Music\"\nvolume = 0.8\nshuffle = false\nrepeat = false\nlanguage = \"auto\"\nseek_step = 5\nvolume_step = 0.05\nyt_dlp_path = \"yt-dlp\"\nyt_dlp_format = \"mp3\"\nyt_dlp_quality = \"128K\"\nyt_dlp_output = \"%(title)s.%(ext)s\"\nyt_search_results = 15\ntheme_mode = \"auto\"\ntheme_preset = \"lavender\"\nuse_glassmorphism = true\ncorner_radius = 10.0\nbackground_kind = \"none\"\nbackground_color = \"#11111b\"\nbackground_gradient_from = \"#1e1b2e\"\nbackground_gradient_to = \"#0f0e17\"\nbackground_gradient_angle = 135.0\nbackground_image = \"\"\nlyrics_online = true\nspectrum_style = \"mirrored\"\ncover_size = 240.0\nphone_port = 8337\nbot_data_dir = \"~/src/YoutubeMusicDiscordBot/data\"\n";
 
 #[cfg(test)]
 mod tests {
