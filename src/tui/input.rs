@@ -69,6 +69,13 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
                 app.remove_from_playlist();
             }
         }
+        KeyCode::Char('X') => match app.selected_track() {
+            Some(i) => {
+                let track = &app.tracks[i];
+                app.modal = Some(Modal::ConfirmDeleteSongs(vec![(track.path.clone(), track.title.clone())]));
+            }
+            None => app.info("Select a song to delete"),
+        },
         KeyCode::Char('D') => match target_playlist(app) {
             Some(name) => app.modal = Some(Modal::ConfirmDelete(name)),
             None => app.info("Select a playlist first"),
@@ -274,6 +281,16 @@ fn modal_key(app: &mut App, key: KeyEvent) {
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                     app.modal = None;
                     app.delete_playlist(&name);
+                }
+                _ => app.modal = None,
+            }
+        }
+        Modal::ConfirmDeleteSongs(items) => {
+            let items = items.clone();
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    app.modal = None;
+                    app.delete_songs(items);
                 }
                 _ => app.modal = None,
             }

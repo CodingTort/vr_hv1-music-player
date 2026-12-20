@@ -53,8 +53,8 @@ pub fn view(state: &AppState, text_size: f32) -> Element<'_, Message> {
     .into_iter()
     .flatten()
     .collect();
-    let japanese = state.is_japanese_song(track);
-    if notes.is_empty() && !japanese {
+    let script_song = state.has_script_switch(track);
+    if notes.is_empty() && !script_song {
         return body;
     }
 
@@ -72,10 +72,10 @@ pub fn view(state: &AppState, text_size: f32) -> Element<'_, Message> {
                 .padding([2, 6]),
         );
     }
-    if japanese {
+    if script_song {
         bar = bar.push(
             toggler(state.lyrics_romaji)
-                .label("Romaji")
+                .label(if state.is_korean_song(track) { "Romaja" } else { "Romaji" })
                 .text_size(12)
                 .size(16)
                 .on_toggle(Message::ToggleLyricsRomaji),

@@ -4,6 +4,29 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.4.0] - 2026-12-21
+
+### Added
+
+- **Korean lyrics**: Korean songs load their Hangul lyrics from LRCLIB, and the script switch (`j` in the
+  terminal client, **Romaja** in the lyrics panel) romanises them by rule (Revised Romanization, with
+  liaison and nasalization). Chinese lyrics are no longer mistaken for Japanese.
+- **Delete songs** (desktop: `Delete` key or right-click → **Delete song…**; terminal: `X`): the audio
+  file and its `.lrc` go to a 3-day backup dump (`~/.local/share/lavanda/deleted/`), are removed from the
+  library, playlists, favourites and play counts, and are purged automatically after 3 days. Adding the
+  song back from YouTube or a playlist import restores it from the dump instead of downloading it again.
+
+### Changed
+
+- **More lyrics found**: YouTube-style titles are cleaned up more thoroughly (artist aliases in brackets,
+  `Artist『Title』`, descriptions after a pipe, decorations like `Official MV`, Latin titles in brackets
+  for Hangul songs), and several cleaned-up readings are tried in turn.
+- **More accurate romaji**: particles は / へ / を are written as sung (*wa* / *e* / *o*) by part of speech,
+  こんにちは / こんばんは become *konnichiwa* / *konbanwa*, and auxiliaries (`てる`, `いる`, `しまう`…)
+  stay on their verb (愛してる → *aishiteru*). English words like "he" are no longer rewritten.
+- **Furigana no longer overlaps**: readings in the desktop lyrics view are shifted apart when they would
+  touch a neighbouring reading.
+
 ## [1.3.1] - 2026-11-21
 
 ### Fixed
@@ -155,6 +178,7 @@ The first release of this fork, based on [lavanda](https://github.com/sheep-farm
 - Lyrics uploads with a translation woven in highlighted the translation.
 - Leftover `notify-send` processes piled up.
 
+[1.4.0]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v1.4.0
 [1.3.1]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v1.3.1
 [1.3.0]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v1.3.0
 [1.2.2]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v1.2.2

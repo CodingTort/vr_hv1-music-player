@@ -477,6 +477,8 @@ fn draw_lyrics(f: &mut Frame, app: &mut App, area: Rect, p: Pal, bordered: bool)
     if let Some(track) = app.current_track() {
         if app.is_japanese_song(track) {
             title.push(Span::styled(if app.romaji { "romaji " } else { "日本語 " }, Style::default().fg(p.accent)));
+        } else if app.is_korean_song(track) {
+            title.push(Span::styled(if app.romaji { "romaja " } else { "한국어 " }, Style::default().fg(p.accent)));
         }
     }
     if app.lyrics_offset != 0.0 {
@@ -795,7 +797,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 ("l", "like / unlike"),
                 ("e", "edit tags"),
                 ("k", "lyrics panel"),
-                ("j", "Japanese ⇄ romaji"),
+                ("j", "Japanese / Korean ⇄ romaji"),
                 ("g", "furigana on / off"),
                 ("[  ]", "lyrics 0.5 s earlier / later"),
                 ("0", "reset lyrics timing"),
@@ -804,6 +806,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 ("a", "add song to playlist"),
                 ("d", "remove song from playlist"),
                 ("R  D", "rename / delete playlist"),
+                ("X", "delete song (backup dump, 3 days)"),
                 ("x  i", "export / import playlist (CSV)"),
                 ("y", "search & download from YouTube"),
                 ("o  O", "play on phone ⇄ here / phone code"),
@@ -834,6 +837,22 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
             let lines = vec![
                 Line::from(Span::styled(fit(&format!("Delete “{name}”?"), inner.width as usize), Style::default().fg(p.text))),
                 Line::from(Span::styled("The songs stay in your library.  y / n", Style::default().fg(p.dim))),
+            ];
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        Modal::ConfirmDeleteSongs(items) => {
+            let r = centered(area, 62, 6);
+            let inner = dialog(f, r, "Delete song", p);
+            let w = inner.width as usize;
+            let what = if items.len() == 1 {
+                format!("Move “{}” to the backup dump?", items[0].1)
+            } else {
+                format!("Move {} songs to the backup dump?", items.len())
+            };
+            let lines = vec![
+                Line::from(Span::styled(fit(&what, w), Style::default().fg(p.text))),
+                Line::from(Span::styled(fit("Kept 3 days; adding back restores it, no re-download.", w), Style::default().fg(p.dim))),
+                Line::from(Span::styled("y / n", Style::default().fg(p.dim))),
             ];
             f.render_widget(Paragraph::new(lines), inner);
         }

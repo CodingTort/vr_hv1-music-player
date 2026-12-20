@@ -5,7 +5,7 @@
 //! it can send the music to a phone (`o`, see `phone.rs`).
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use ratatui::crossterm::execute;
@@ -21,6 +21,9 @@ mod config;
 #[allow(dead_code)]
 #[path = "../cover.rs"]
 mod cover;
+#[allow(dead_code, unused_imports)]
+#[path = "../deleted.rs"]
+mod deleted;
 #[allow(dead_code, unused_imports)]
 #[path = "../library/mod.rs"]
 mod library;
@@ -90,6 +93,7 @@ fn main() -> io::Result<()> {
     config::load();
     locale::load();
     persist::init();
+    deleted::purge_expired();
     let cfg = config::get();
     theme::reload_with_mode(&cfg.theme_mode, &cfg.theme_preset);
 
@@ -121,7 +125,14 @@ fn main() -> io::Result<()> {
     }));
     execute!(io::stdout(), EnableMouseCapture)?;
     let result = (|| -> io::Result<()> {
+        let mut last_purge = Instant::now();
         while !app.should_quit {
+            // Back-up dump: songs deleted more than 3 days ago are removed for
+            // good, also while the player stays open.
+            if last_purge.elapsed() >= Duration::from_secs(3600) {
+                deleted::purge_expired();
+                last_purge = Instant::now();
+            }
             // The GUI's smoothing: bars jump up with a hit, fall back slower.
             while let Ok(bins) = spectrum_rx.try_recv() {
                 if app.output == app::Output::Laptop {

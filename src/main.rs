@@ -2,6 +2,7 @@ mod app;
 mod audio;
 mod config;
 mod cover;
+mod deleted;
 mod library;
 mod locale;
 mod lyrics;

@@ -278,15 +278,24 @@ impl Record {
 
 async fn fetch_lrclib(q: &Query) -> Result<Option<Record>, String> {
     let secs = q.duration.as_secs_f64();
+    let candidates = search_candidates(&q.title, &q.artist);
 
-    // 1. The exact signature — what properly tagged files hit.
+    // 1. The exact signature — what properly tagged files hit. Also tried with
+    //    the cleaned-up artist and title, when those differ.
     let duration = format!("{}", secs.round() as u64);
-    let mut params = vec![("track_name", q.title.as_str()), ("artist_name", q.artist.as_str())];
-    if secs > 0.0 {
-        params.push(("duration", duration.as_str()));
+    let mut attempts: Vec<(&str, &str)> = vec![(q.title.as_str(), q.artist.as_str())];
+    if let Some((artist, title)) = candidates.first() {
+        if title != q.title.trim() || artist != q.artist.trim() {
+            attempts.push((title.as_str(), artist.as_str()));
+        }
     }
     let mut interleaved_match = None;
-    if let Some(body) = lrclib_get("get", &params).await? {
+    for (title, artist) in attempts {
+        let mut params = vec![("track_name", title), ("artist_name", artist)];
+        if secs > 0.0 {
+            params.push(("duration", duration.as_str()));
+        }
+        let Some(body) = lrclib_get("get", &params).await? else { continue };
         let record: Record =
             serde_json::from_str(&body).map_err(|e| format!("unexpected LRCLIB response: {e}"))?;
         let record = check_timing(record, secs);
@@ -295,21 +304,33 @@ async fn fetch_lrclib(q: &Query) -> Result<Option<Record>, String> {
         }
         // A translation woven in on the same timestamps: look for a clean
         // upload first, and use this one only if there is none.
-        interleaved_match = Some(record);
+        if interleaved_match.is_none() {
+            interleaved_match = Some(record);
+        }
     }
 
-    // 2. A search with the title cleaned up, for tags copied from YouTube
-    //    such as "【Ado】患者A (Patient A)".
-    let (artist, title) = search_terms(&q.title, &q.artist);
-    let query = format!("{artist} {title}");
-    let Some(body) = lrclib_get("search", &[("q", query.trim())]).await? else {
-        return Ok(interleaved_match);
-    };
-    let candidates: Vec<Record> =
-        serde_json::from_str(&body).map_err(|e| format!("unexpected LRCLIB response: {e}"))?;
-    let found = pick(candidates, secs, &title).map(|r| check_timing(r, secs));
-    if found.as_ref().is_some_and(|r| r.synced_lyrics.is_some() && !r.interleaved()) {
-        return Ok(found);
+    // 2. Searches with the artist and title cleaned up, for tags copied from
+    //    YouTube such as "【Ado】患者A (Patient A)" or
+    //    "YENA (최예나) - 캐치 캐치 (Catch Catch) MV". Cleanups can be
+    //    ambiguous, so several readings are tried in turn.
+    let mut found: Option<Record> = None;
+    for (artist, title) in &candidates {
+        let query = format!("{artist} {title}");
+        let Some(body) = lrclib_get("search", &[("q", query.trim())]).await? else { continue };
+        let list: Vec<Record> =
+            serde_json::from_str(&body).map_err(|e| format!("unexpected LRCLIB response: {e}"))?;
+        let Some(record) = pick(list, secs, title).map(|r| check_timing(r, secs)) else { continue };
+        if record.synced_lyrics.is_some() && !record.interleaved() {
+            return Ok(Some(record));
+        }
+        // Keep the best non-ideal result: synced-beats-plain, first wins ties.
+        let better = match &found {
+            None => true,
+            Some(old) => record.synced_lyrics.is_some() && old.synced_lyrics.is_none(),
+        };
+        if better {
+            found = Some(record);
+        }
     }
     if interleaved_match.is_some() {
         return Ok(interleaved_match);
@@ -322,10 +343,20 @@ async fn fetch_lrclib(q: &Query) -> Result<Option<Record>, String> {
     //    original artist (Ado's "Overdose" is natori's song). This search
     //    returns other songs sharing the name, so `pick_by_name` is strict.
     let japanese = has_japanese(&format!("{} {}", q.title, q.artist));
-    if let Some(body) = lrclib_get("search", &[("track_name", title.as_str())]).await? {
-        let candidates: Vec<Record> =
+    let mut tried: Vec<String> = Vec::new();
+    for (_, title) in &candidates {
+        let norm = normalize(title);
+        if norm.is_empty() || tried.contains(&norm) {
+            continue;
+        }
+        if tried.len() >= 3 {
+            break;
+        }
+        tried.push(norm);
+        let Some(body) = lrclib_get("search", &[("track_name", title.as_str())]).await? else { continue };
+        let list: Vec<Record> =
             serde_json::from_str(&body).map_err(|e| format!("unexpected LRCLIB response: {e}"))?;
-        if let Some(r) = pick_by_name(candidates, secs, &title, japanese) {
+        if let Some(r) = pick_by_name(list, secs, title, japanese) {
             return Ok(Some(check_timing(r, secs)));
         }
     }
@@ -368,22 +399,29 @@ fn check_timing(mut record: Record, secs: f64) -> Record {
 fn pick(candidates: Vec<Record>, secs: f64, title: &str) -> Option<Record> {
     let diff = |r: &Record| (r.duration.unwrap_or(f64::MAX) - secs).abs();
     let has = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.trim().is_empty());
-
-    // Closest length, but an upload with a translation woven in only when
-    // there is no clean one.
-    let synced = candidates
-        .iter()
-        .filter(|r| has(&r.synced_lyrics) && diff(r) <= MAX_DURATION_DIFF)
-        .min_by(|a, b| a.interleaved().cmp(&b.interleaved()).then(diff(a).total_cmp(&diff(b))));
-    if let Some(r) = synced {
-        return Some(r.clone());
-    }
-
     let want = normalize(title);
     let same_song = |r: &Record| {
         let name = normalize(r.track_name.as_deref().unwrap_or(""));
         !want.is_empty() && !name.is_empty() && (name.contains(&want) || want.contains(&name))
     };
+
+    // Closest length among uploads of the right song, preferring clean over
+    // an upload with a translation woven in. A result whose name doesn't
+    // match is still accepted (search queries already carry the title), just
+    // ranked below ones that do.
+    let synced = candidates
+        .iter()
+        .filter(|r| has(&r.synced_lyrics) && diff(r) <= MAX_DURATION_DIFF)
+        .min_by(|a, b| {
+            (!same_song(a))
+                .cmp(&(!same_song(b)))
+                .then(a.interleaved().cmp(&b.interleaved()))
+                .then(diff(a).total_cmp(&diff(b)))
+        });
+    if let Some(r) = synced {
+        return Some(r.clone());
+    }
+
     candidates
         .into_iter()
         .filter(|r| has(&r.plain_lyrics) && same_song(r))
@@ -423,70 +461,344 @@ async fn lrclib_get(endpoint: &str, params: &[(&str, &str)]) -> Result<Option<St
 
 // ── Search terms (for the fuzzy fallback) ────────────────────────────────────
 
-/// Works out the (artist, song) to search for from tags that may come from
-/// YouTube, where the artist tag is the channel and the title is decorated:
-/// `米津玄師 MV「Lemon」` → `Lemon`, `【Ado】患者A (Patient A)` → `患者A`, and
-/// `Rick Astley - Never Gonna Give You Up (Official Video)` by `RickAstleyVEVO`
-/// → `Rick Astley`, `Never Gonna Give You Up`.
-fn search_terms(title: &str, artist: &str) -> (String, String) {
+/// Words that decorate a YouTube title without being part of the song's name:
+/// "Official MV", "[Official Video]", "Lyrics", "4K"…
+fn is_decoration(word: &str) -> bool {
+    let w: String = word.chars().filter(|c| c.is_alphanumeric() || *c == '/').collect::<String>().to_lowercase();
+    matches!(
+        w.as_str(),
+        "mv" | "m/v" | "pv" | "official" | "music" | "video" | "audio" | "lyric" | "lyrics"
+            | "visualizer" | "hd" | "4k" | "8k" | "short"
+    )
+}
+
+/// "Official Music Video" (or "MV", "Lyrics", "4K"…) at the end of a title.
+fn trim_decorations(text: &str) -> String {
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    while !words.is_empty() && is_decoration(words[words.len() - 1]) {
+        words.pop();
+    }
+    words.join(" ")
+}
+
+/// Leading 【…】 tags that are decorations (`【MV】`), not the artist (`【Ado】`).
+fn strip_leading_tags(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_start();
+        let Some(rest) = trimmed.strip_prefix('【') else { break };
+        let Some(end) = rest.find('】') else { break };
+        if !is_decoration(&rest[..end]) {
+            break;
+        }
+        text = &rest[end + '】'.len_utf8()..];
+    }
+    text.trim()
+}
+
+/// An artist name from a tag, without channel suffixes ("- Topic", "VEVO").
+fn clean_artist(artist: &str) -> String {
     let artist = artist.trim();
     let artist = artist.strip_suffix(" - Topic").unwrap_or(artist);
-    let mut artist = artist.strip_suffix("VEVO").unwrap_or(artist).trim().to_string();
+    artist.strip_suffix("VEVO").unwrap_or(artist).trim().to_string()
+}
 
-    // Japanese corner brackets usually wrap the song name itself.
-    for (open, close) in [('「', '」'), ('『', '』')] {
-        let inner = title
-            .split_once(open)
-            .and_then(|(_, rest)| rest.split_once(close))
-            .map(|(inner, _)| inner.trim());
-        if let Some(song) = inner.filter(|s| !s.is_empty()) {
-            return (artist, song.to_string());
-        }
+/// `米津玄師 MV「Lemon」` or `鈴木雅之『DADDY ! DADDY ! DO !』…` →
+/// (artist before the bracket, title inside). Whichever bracket opens first
+/// is the title: `『』` around the song, with the anime's `「」` after it.
+fn quoted_title(body: &str) -> Option<(String, String)> {
+    let candidates: Vec<(usize, char, char)> = [('『', '』'), ('「', '」')]
+        .into_iter()
+        .filter_map(|(open, close)| body.find(open).map(|i| (i, open, close)))
+        .collect();
+    let &(start, open, close) = candidates.iter().min_by_key(|(i, _, _)| *i)?;
+    let inner_start = start + open.len_utf8();
+    let inner = &body[inner_start..];
+    let end = inner.find(close)?;
+    let title = inner[..end].trim();
+    if title.is_empty() {
+        return None;
     }
+    let prefix = trim_decorations(body[..start].trim());
+    Some((prefix, title.to_string()))
+}
 
-    // Drop bracketed tags: 【MV】, [Official Video], (Patient A), （…）.
-    let mut kept = String::new();
+/// `ILLIT (아일릿) ‘It’s Me’ Official MV` → (`ILLIT`, `‘It’s Me’ Official MV`):
+/// a one-word artist followed by its name in another script in brackets.
+fn alias_title(body: &str) -> Option<(String, String)> {
+    let i = body.find(['(', '（'])?;
+    let prefix = body[..i].trim();
+    if prefix.is_empty() || prefix.split_whitespace().count() != 1 {
+        return None;
+    }
+    let open = body[i..].chars().next()?;
+    let close = if open == '（' { '）' } else { ')' };
+    let rest = &body[i + open.len_utf8()..];
+    let end = rest.find(close)?;
+    let inner = &rest[..end];
+    if !inner.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
+        return None;
+    }
+    let after = rest[end + close.len_utf8()..]
+        .trim()
+        .trim_start_matches(['-', '–', '—', '|', '｜', ':', '·'])
+        .trim();
+    if after.is_empty() {
+        return None;
+    }
+    Some((prefix.to_string(), after.to_string()))
+}
+
+/// Contents of `(…)` / `（…）` / `[…]` / `［…］` groups, for titles that carry
+/// a translation in brackets: "캐치 캐치 (Catch Catch)" → "Catch Catch".
+fn bracket_contents(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
     let mut depth = 0u32;
-    for c in title.chars() {
+    let mut cur = String::new();
+    for c in text.chars() {
         match c {
-            '(' | '[' | '【' | '（' | '［' => depth += 1,
-            ')' | ']' | '】' | '）' | '］' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => kept.push(c),
+            '(' | '（' | '[' | '［' => {
+                depth += 1;
+                cur.clear();
+            }
+            ')' | '）' | ']' | '］' => {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 && !cur.trim().is_empty() {
+                        out.push(cur.trim().to_string());
+                    }
+                }
+            }
+            c if depth > 0 => cur.push(c),
             _ => {}
         }
     }
+    out
+}
 
-    // "Artist - Title": keep the title's spelling of the artist, which beats
-    // a channel name like "RickAstleyVEVO".
-    let mut song = kept.trim();
+/// A bracketed string usable as an alternative song title: real words, in
+/// Latin letters (so not a decoration like "Official Video" or a year), not
+/// a long description.
+fn usable_alt_title(content: &str) -> Option<String> {
+    let cleaned = clean_song(content);
+    if cleaned.is_empty() || cleaned.chars().count() > 60 {
+        return None;
+    }
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.is_empty() || words.len() > 6 {
+        return None;
+    }
+    let has_letters = cleaned.chars().any(|c| c.is_ascii_alphabetic());
+    let all_decorations = words.iter().all(|w| is_decoration(w));
+    (has_letters && !all_decorations).then_some(cleaned)
+}
+
+/// Earliest description separator: " - ", " – ", " — ", "|", "｜".
+fn split_description(text: &str) -> Option<(&str, &str)> {
+    let mut best: Option<(usize, usize)> = None;
     for sep in [" - ", " – ", " — "] {
-        if let Some((left, right)) = song.split_once(sep) {
-            if normalize(left) == normalize(&artist) {
-                artist = left.trim().to_string();
-                song = right.trim();
-                break;
+        if let Some(i) = text.find(sep) {
+            if best.is_none_or(|(b, _)| i < b) {
+                best = Some((i, sep.len()));
             }
         }
     }
-    // "Title feat. Someone" → "Title". The markers are ASCII, so the byte
-    // index found is always a char boundary.
+    for sep in ["|", "｜"] {
+        if let Some(i) = text.find(sep) {
+            if best.is_none_or(|(b, _)| i < b) {
+                best = Some((i, sep.len()));
+            }
+        }
+    }
+    let (i, len) = best?;
+    Some((text[..i].trim(), text[i + len..].trim()))
+}
+
+/// Whether the part after a dash reads like video description rather than
+/// the song's own title: "… | HOYO-MiX Official … Lyrics", "… - Official Video".
+fn looks_like_description(tail: &str) -> bool {
+    const WORDS: &[&str] = &["official", "mv", "video", "audio", "lyrics", "lyric", "pinyin", "translation", "color", "coded", "eng", "sub"];
+    let lower = tail.to_lowercase();
+    tail.contains(['|', '｜']) || lower.split_whitespace().any(|w| WORDS.contains(&w.trim_matches(|c: char| !c.is_alphanumeric())))
+}
+
+/// The artist named in a `| HOYO-MiX Official …` description segment.
+fn pipe_artist(body: &str) -> Option<String> {
+    for segment in body.split(['|', '｜']).skip(1) {
+        let Some(first) = segment.split_whitespace().next() else { continue };
+        let token = first.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+        if token.chars().count() >= 2
+            && token.chars().any(|c| c.is_alphabetic())
+            && !is_decoration(token)
+        {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+/// Removes decorations, bracketed tags, feature credits and cover labels from
+/// a song title: `【Ado】患者A (Patient A)` → `患者A`,
+/// `‘It’s Me’ Official MV` → `It's Me`, `DADDY ! DADDY ! DO ! feat. 鈴木愛理`
+/// → `DADDY ! DADDY ! DO !`.
+fn clean_song(raw: &str) -> String {
+    // Curly quotes read the same as straight ones in searches.
+    let mut kept = String::new();
+    let mut depth = 0u32;
+    for c in raw.chars() {
+        let c = match c {
+            '‘' | '’' | '‚' | '‛' | '`' | '´' => '\'',
+            '“' | '”' | '„' | '‟' => '"',
+            c => c,
+        };
+        match c {
+            '(' | '[' | '【' | '（' | '［' => depth += 1,
+            ')' | ']' | '】' | '）' | '］' => depth = depth.saturating_sub(1),
+            c if depth == 0 => kept.push(c),
+            _ => {}
+        }
+    }
+    // "Title feat. Someone" → "Title"; also drops "Song - Cover".
     for marker in [" feat. ", " ft. ", " featuring ", " cover", " covered by "] {
-        // Also drops "Song - Cover" / "Song covered by Someone".
-        let hit = song.as_bytes().windows(marker.len()).position(|w| w.eq_ignore_ascii_case(marker.as_bytes()));
-        if let Some(i) = hit {
-            song = &song[..i];
+        // The markers are ASCII, so the byte index found is a char boundary.
+        if let Some(i) = kept.as_bytes().windows(marker.len()).position(|w| w.eq_ignore_ascii_case(marker.as_bytes())) {
+            kept.truncate(i);
         }
     }
     // Cover labels: Ado's 歌いました ("I sang it") and the usual 歌ってみた.
-    let song = song.replace("歌いました", " ").replace("歌ってみた", " ");
-    let song = song.trim().trim_end_matches(['-', '–', '—', '/']).trim();
-
-    let song = song.split_whitespace().collect::<Vec<_>>().join(" ");
-    if song.is_empty() {
-        (artist, title.trim().to_string())
-    } else {
-        (artist, song)
+    let kept = kept.replace("歌いました", " ").replace("歌ってみた", " ");
+    let words: Vec<&str> = kept.split_whitespace().collect();
+    let mut end = words.len();
+    while end > 1 && is_decoration(words[end - 1]) {
+        end -= 1;
     }
+    let song = words[..end].join(" ");
+    song.trim()
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—' | '/' | '|' | '｜' | ':' | '：' | '\'' | '"'))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Plausible (artist, song) pairs to search for, best first, from tags that
+/// may come from YouTube, where the artist tag is the channel and the title
+/// is decorated. See `search_terms` for the first one.
+fn search_candidates(title: &str, artist: &str) -> Vec<(String, String)> {
+    let original = title.trim();
+    let base = clean_artist(artist);
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push = |artist: &str, title: &str| {
+        let text = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (artist, title) = (text(artist), text(title));
+        if artist.is_empty() || title.is_empty() {
+            return;
+        }
+        if !out.iter().any(|(a, t)| normalize(a) == normalize(&artist) && normalize(t) == normalize(&title)) {
+            out.push((artist, title));
+        }
+    };
+
+    // Tag artist, and the last name of a "Channel, Artist" tag.
+    let mut tag_artists = vec![base.clone()];
+    if let Some(last) = base.rsplit(',').next().map(str::trim) {
+        if !last.is_empty() && last != base && last.chars().any(|c| c.is_alphabetic()) {
+            tag_artists.push(last.to_string());
+        }
+    }
+
+    let body = strip_leading_tags(original);
+    let mut main_artist = base.clone();
+    let mut main_body = body.to_string();
+
+    if let Some((prefix, inner)) = quoted_title(body) {
+        if !prefix.is_empty() {
+            main_artist = prefix;
+        }
+        main_body = inner;
+    } else if let Some((alias, rest)) = alias_title(body) {
+        main_artist = alias;
+        main_body = rest;
+    }
+
+    // Decoration-free title; the original when nothing is left.
+    let mut main_title = clean_song(&main_body);
+    if main_title.is_empty() {
+        main_title = original.to_string();
+    }
+    let mut alt_titles: Vec<String> = bracket_contents(&main_body)
+        .iter()
+        .filter_map(|c| usable_alt_title(c))
+        .collect();
+    alt_titles.retain(|t| normalize(t) != normalize(&main_title));
+    alt_titles.dedup();
+
+    // K-pop uploads are often indexed under the Latin title in brackets
+    // ("Catch Catch" for "캐치 캐치"), so try that one first for Hangul titles.
+    if has_korean(&main_title) {
+        alt_titles.reverse();
+    }
+    let mut titles: Vec<String> = Vec::new();
+    if has_korean(&main_title) {
+        titles.append(&mut alt_titles);
+        titles.push(main_title.clone());
+    } else {
+        titles.push(main_title.clone());
+        titles.append(&mut alt_titles);
+    }
+
+    // "Artist - Title" keeps the title's own spelling of the artist (beats
+    // channel names like "RickAstleyVEVO"); "Title - Long description | Name
+    // Official Lyrics" gives the bare title and the name after the pipe.
+    let mut desc_title: Option<String> = None;
+    if let Some((head, tail)) = split_description(&main_title) {
+        let head_norm = normalize(head);
+        if !head_norm.is_empty() && tag_artists.iter().any(|a| normalize(a) == head_norm) {
+            push(head, tail);
+        } else if looks_like_description(tail) {
+            let head_clean = clean_song(head);
+            if !head_clean.is_empty() {
+                desc_title = Some(head_clean);
+            }
+        }
+    }
+
+    let mut artist_order: Vec<String> = Vec::new();
+    let mut add_artist = |a: &str| {
+        if !a.is_empty() && !artist_order.iter().any(|x| normalize(x) == normalize(a)) {
+            artist_order.push(a.to_string());
+        }
+    };
+    add_artist(&main_artist);
+    if let Some(from_pipe) = pipe_artist(body) {
+        add_artist(&from_pipe);
+    }
+    for a in &tag_artists {
+        add_artist(a);
+    }
+
+    if let Some(desc) = &desc_title {
+        for a in &artist_order {
+            push(a, desc);
+        }
+    }
+    for t in &titles {
+        for a in &artist_order {
+            push(a, t);
+        }
+    }
+    if out.is_empty() {
+        out.push((base, original.to_string()));
+    }
+    out
+}
+
+/// The best (artist, song) to search for from tags that may come from YouTube:
+/// `米津玄師 MV「Lemon」` → `Lemon`, `【Ado】患者A (Patient A)` → `患者A`,
+/// `Rick Astley - Never Gonna Give You Up (Official Video)` by `RickAstleyVEVO`
+/// → `Rick Astley`, `Never Gonna Give You Up`, `YENA (최예나) - 캐치 캐치
+/// (Catch Catch) MV` → `YENA`, `Catch Catch`.
+#[cfg(test)]
+fn search_terms(title: &str, artist: &str) -> (String, String) {
+    search_candidates(title, artist).into_iter().next().unwrap_or_else(|| (clean_artist(artist), title.trim().to_string()))
 }
 
 /// Lowercase letters and digits only, for loose comparisons.
@@ -501,6 +813,17 @@ fn is_japanese_char(c: char) -> bool {
     matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{ff66}'..='\u{ff9f}')
 }
 
+/// Whether text contains kana (Japanese is written with kana somewhere;
+/// Chinese isn't).
+pub fn has_kana(text: &str) -> bool {
+    text.chars().any(is_kana)
+}
+
+fn is_korean_char(c: char) -> bool {
+    // Hangul syllables, jamo and compatibility jamo.
+    matches!(c, '\u{AC00}'..='\u{D7A3}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}')
+}
+
 /// Whether text is written in Japanese script: at least 15% of its letters
 /// are kana or kanji (lyrics often mix in English words).
 pub fn has_japanese(text: &str) -> bool {
@@ -512,8 +835,48 @@ pub fn has_japanese(text: &str) -> bool {
     letters > 0 && japanese * 100 >= letters * 15
 }
 
-pub fn lines_have_japanese(lines: &[LyricLine]) -> bool {
-    has_japanese(&lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" "))
+/// Whether text is written in Korean: at least 10% of its letters are Hangul.
+pub fn has_korean(text: &str) -> bool {
+    let (mut letters, mut korean) = (0usize, 0usize);
+    for c in text.chars().filter(|c| c.is_alphabetic()) {
+        letters += 1;
+        korean += is_korean_char(c) as usize;
+    }
+    letters > 0 && korean * 10 >= letters
+}
+
+fn joined_text(lines: &[LyricLine]) -> String {
+    lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" ")
+}
+
+/// Japanese lyrics in Japanese script: kanji alone could be Chinese, so some
+/// kana must be present for the romaji switch to apply.
+pub fn lines_have_japanese_script(lines: &[LyricLine]) -> bool {
+    let text = joined_text(lines);
+    has_japanese(&text) && has_kana(&text)
+}
+
+pub fn lines_have_korean(lines: &[LyricLine]) -> bool {
+    has_korean(&joined_text(lines))
+}
+
+/// The native script of lyrics, for the script switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Script {
+    Japanese,
+    Korean,
+}
+
+/// Which script the lyrics are written in (None for other languages).
+pub fn lines_script(lines: &[LyricLine]) -> Option<Script> {
+    let text = joined_text(lines);
+    if has_kana(&text) && has_japanese(&text) {
+        Some(Script::Japanese)
+    } else if has_korean(&text) {
+        Some(Script::Korean)
+    } else {
+        None
+    }
 }
 
 /// Whether lyrics are Japanese written in romaji: most words split cleanly
@@ -636,7 +999,7 @@ pub async fn romanize(lines: Vec<LyricLine>) -> Result<Vec<LyricLine>, String> {
     let mut romaji = text.split('\n');
     Ok(lines
         .into_iter()
-        .map(|l| LyricLine { time: l.time, text: spoken_particles(romaji.next().unwrap_or("")) })
+        .map(|l| LyricLine { time: l.time, text: spoken_particles(romaji.next().unwrap_or(""), !spaced) })
         .collect())
 }
 
@@ -654,7 +1017,7 @@ fn is_kanji(c: char) -> bool {
 }
 
 fn is_kana(c: char) -> bool {
-    matches!(c, '\u{3040}'..='\u{30ff}')
+    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{ff66}'..='\u{ff9f}')
 }
 
 /// Whether lines are Japanese with kanji to annotate (kana rules out
@@ -808,14 +1171,30 @@ fn to_hiragana(text: &str) -> String {
 fn mecab_kana(words: &[Word]) -> String {
     let mut out = String::new();
     for w in words {
-        let text = match &w.reading {
-            Some(r) if w.surface.chars().any(is_kanji) => r.as_str(),
-            _ => w.surface.as_str(),
-        };
+        let surface = w.surface.as_str();
         let (pos, sub) = (w.pos.0.as_str(), w.pos.1.as_str());
+        // Particles are written as sung: は "wa", へ "e", を "o". The greeting
+        // こんにちは keeps a particle-like は that is also sung "wa".
+        let particle = match (pos, surface) {
+            ("助詞", "は") => Some("わ"),
+            ("助詞", "へ") => Some("え"),
+            ("助詞", "を") => Some("お"),
+            (_, "こんにちは") => Some("こんにちわ"),
+            (_, "こんばんは") => Some("こんばんわ"),
+            _ => None,
+        };
+        let text = match particle {
+            Some(kana) => kana,
+            None => match &w.reading {
+                Some(r) if surface.chars().any(is_kanji) => r.as_str(),
+                _ => surface,
+            },
+        };
+        // Auxiliaries stay on their word: 愛してる (愛し + てる), 行ってしまう;
+        // particles attach only when they are part of the verb (て, で, ちゃ…).
         let attaches = pos == "助動詞"
-            || (pos == "助詞" && sub == "接続助詞" && matches!(w.surface.as_str(), "て" | "で" | "ちゃ" | "じゃ" | "ば"))
-            || (pos == "動詞" && sub == "接尾")
+            || (pos == "動詞" && (sub == "非自立" || sub == "接尾"))
+            || (pos == "助詞" && sub == "接続助詞" && matches!(surface, "て" | "で" | "ちゃ" | "じゃ" | "ば"))
             || (pos == "名詞" && sub == "接尾");
         if !out.is_empty() && !attaches {
             out.push(' ');
@@ -899,10 +1278,15 @@ fn merge_plain(pieces: Vec<Ruby>) -> Vec<Ruby> {
     out
 }
 
-/// Romaji for Japanese lyrics. People's romaji beats kakasi's (which now and
-/// then drops a conjugated kanji, and runs kana words together), so a romaji
-/// upload on LRCLIB that fits the track wins; otherwise the kakasi version.
+/// Romaji for Japanese lyrics (or romaja for Korean lyrics). People's romaji
+/// beats kakasi's (which now and then drops a conjugated kanji, and runs kana
+/// words together), so a romaji upload on LRCLIB that fits the track wins;
+/// otherwise the kakasi version. Korean is romanised by rule, in Rust.
 pub async fn romaji(q: Query, lines: Vec<LyricLine>, synced: bool) -> Lyrics {
+    if lines_have_korean(&lines) {
+        let ours = romanize_korean(lines);
+        return if synced { Lyrics::Synced(ours) } else { Lyrics::Plain(ours) };
+    }
     match romanize(lines).await {
         Ok(ours) => {
             if crate::config::get().lyrics_online {
@@ -925,14 +1309,23 @@ pub async fn romaji(q: Query, lines: Vec<LyricLine>, synced: bool) -> Lyrics {
     }
 }
 
-/// The Japanese version of lyrics that came in romaji, on the romaji's
-/// timing (see `romaji`): the switch changes the words, never when they come.
+/// The original-script version (Japanese or Korean) of lyrics that came in
+/// romaji, on the romaji's timing (see `romaji`): the switch changes the
+/// words, never when they come.
 pub async fn japanese(q: Query, lines: Vec<LyricLine>, synced: bool) -> Lyrics {
-    let found = find_japanese(q).await;
+    let korean = has_korean(&format!("{} {}", q.title, q.artist));
+    let found = if korean { find_korean(q).await } else { find_japanese(q).await };
     let (Lyrics::Synced(theirs), true) = (&found, synced) else { return found };
     // Lining the lines up needs both sides in romaji; without kakasi the
-    // upload is shown as it is.
-    let Ok(theirs_romaji) = romanize(theirs.clone()).await else { return found };
+    // Japanese upload is shown as it is.
+    let theirs_romaji = if korean {
+        romanize_korean(theirs.clone())
+    } else {
+        match romanize(theirs.clone()).await {
+            Ok(r) => r,
+            Err(_) => return found,
+        }
+    };
     let romaji: Vec<String> = theirs_romaji.into_iter().map(|l| l.text).collect();
     Lyrics::Synced(retime(&lines, &lines, theirs, &romaji))
 }
@@ -1000,19 +1393,22 @@ async fn find_romaji(q: &Query, ours: &[LyricLine]) -> Option<Lyrics> {
         return Some(r.into_lyrics());
     }
     let secs = q.duration.as_secs_f64();
-    let (artist, title) = search_terms(&q.title, &q.artist);
-    // Romaji uploads are usually titled in romaji, so also ask with kakasi's
-    // reading of the title.
-    let mut queries = vec![format!("{artist} {title}")];
-    if has_japanese(&format!("{artist} {title}")) {
-        let names = vec![
-            LyricLine { time: Duration::ZERO, text: artist.clone() },
-            LyricLine { time: Duration::ZERO, text: title.clone() },
-        ];
-        if let Ok(r) = romanize(names).await {
-            queries.push(format!("{} {}", r[0].text, r[1].text));
+    // Romaji uploads are usually titled in romaji, so also ask with the
+    // reading of the title, and try the top cleaned-up readings of the tags.
+    let mut queries = Vec::new();
+    for (artist, title) in search_candidates(&q.title, &q.artist).into_iter().take(2) {
+        queries.push(format!("{artist} {title}"));
+        if has_japanese(&format!("{artist} {title}")) {
+            let names = vec![
+                LyricLine { time: Duration::ZERO, text: artist.clone() },
+                LyricLine { time: Duration::ZERO, text: title.clone() },
+            ];
+            if let Ok(r) = romanize(names).await {
+                queries.push(format!("{} {}", r[0].text, r[1].text));
+            }
         }
     }
+    queries.dedup();
     let reference = romaji_grams(&ours.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"));
     let mut candidates: Vec<Record> = Vec::new();
     for query in &queries {
@@ -1067,11 +1463,12 @@ fn shared_share(reference: &std::collections::HashSet<String>, other: &std::coll
     reference.intersection(other).count() as f32 / reference.len() as f32
 }
 
-/// kakasi spells the particles は and を as written ("ha", "wo"); lyrics
-/// romaji spells them as sung ("wa", "o"). It may also write the long-vowel
-/// mark ー as "^" ("pa^ka^"), which becomes a doubled vowel ("paakaa").
-/// Also tidies the spacing.
-fn spoken_particles(line: &str) -> String {
+/// kakasi writes the long-vowel mark ー as "^" ("pa^ka^"); it becomes a
+/// doubled vowel ("paakaa"). Without MeCab (kakasi alone) particles can't be
+/// told from ordinary words, so `map_particles` also rewrites the particles
+/// は and を as sung ("ha" → "wa", "wo" → "o"); with MeCab they were already
+/// turned into わ / え / お by part of speech. Also tidies the spacing.
+fn spoken_particles(line: &str, map_particles: bool) -> String {
     let mut long = String::with_capacity(line.len());
     for c in line.chars() {
         match (c, long.chars().last()) {
@@ -1082,12 +1479,134 @@ fn spoken_particles(line: &str) -> String {
     }
     long.split_whitespace()
         .map(|w| match w {
-            "ha" => "wa",
-            "wo" => "o",
+            "ha" if map_particles => "wa",
+            "wo" if map_particles => "o",
             w => w,
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+// ── Korean (Hangul → romaja) ──────────────────────────────────────────────────
+
+/// Revised Romanization of Hangul lyrics, keeping each line's timing. The
+/// rules are an algorithm, so no dictionary or external tool is needed.
+pub fn romanize_korean(lines: Vec<LyricLine>) -> Vec<LyricLine> {
+    lines.into_iter().map(|l| LyricLine { time: l.time, text: hangul_to_romaja(&l.text) }).collect()
+}
+
+const INITIAL: [&str; 19] =
+    ["g", "kk", "n", "d", "tt", "r", "m", "b", "pp", "s", "ss", "", "j", "jj", "ch", "k", "t", "p", "h"];
+const MEDIAL: [&str; 21] = [
+    "a", "ae", "ya", "yae", "eo", "e", "yeo", "ye", "o", "wa", "wae", "oe", "yo", "u", "wo", "we",
+    "wi", "yu", "eu", "ui", "i",
+];
+const FINAL: [&str; 28] = [
+    "", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "l", "l", "l", "p", "l", "m", "p", "p", "t",
+    "t", "ng", "t", "t", "k", "t", "p", "t",
+];
+
+fn decompose_hangul(c: char) -> Option<(usize, usize, usize)> {
+    let code = c as u32;
+    if !(0xAC00..=0xD7A3).contains(&code) {
+        return None;
+    }
+    let idx = (code - 0xAC00) as usize;
+    Some((idx / 588, (idx % 588) / 28, idx % 28))
+}
+
+/// A final consonant before a vowel moves to the start of the next syllable
+/// (liaison): the final left behind, and the consonant that moves.
+/// 닭이 → 달기 (dal-gi), 값이 → 갑시 (gap-si), 있어 → 이써 (isseo).
+fn liaison(fin: usize) -> (usize, &'static str) {
+    match fin {
+        1 => (0, "g"),
+        2 => (0, "kk"),
+        3 => (1, "s"),
+        4 => (0, "n"),
+        5 => (4, "j"),
+        6 => (4, ""),
+        7 => (0, "d"),
+        8 => (0, "r"),
+        9 => (8, "g"),
+        10 => (8, "m"),
+        11 => (8, "b"),
+        12 => (8, "s"),
+        13 => (8, "t"),
+        14 => (8, "p"),
+        15 => (0, "r"),
+        16 => (0, "m"),
+        17 => (0, "b"),
+        18 => (17, "s"),
+        19 => (0, "s"),
+        20 => (0, "ss"),
+        21 => (21, ""),
+        22 => (0, "j"),
+        23 => (0, "ch"),
+        24 => (0, "k"),
+        25 => (0, "t"),
+        26 => (0, "p"),
+        27 => (0, ""),
+        _ => (0, ""),
+    }
+}
+
+/// A final consonant before ㄴ/ㅁ (or ㄹ) takes the nasal sound of that
+/// syllable: 합니다 → hamnida, 국립 → gungnip.
+fn nasal_final(fin: usize) -> usize {
+    match fin {
+        1 | 2 | 3 | 9 | 24 => 21, // ㄱ → ng
+        17 | 18 | 26 | 14 => 16,  // ㅂ → m
+        7 | 19 | 20 | 22 | 23 | 25 | 27 => 4, // ㄷ → n
+        other => other,
+    }
+}
+
+/// Hangul text in Revised Romanization, with the common sound changes
+/// (liaison, nasalization, ㄴ+ㄹ → ll, ㄹ after a consonant → nn).
+fn hangul_to_romaja(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let syl: Vec<Option<(usize, usize, usize)>> = chars.iter().map(|&c| decompose_hangul(c)).collect();
+    let mut out = String::with_capacity(text.len() * 2);
+    let mut moved_onset: Option<&'static str> = None;
+    let mut prev_final = 0usize;
+    for i in 0..chars.len() {
+        let Some((init, med, fin)) = syl[i] else {
+            out.push(chars[i]);
+            moved_onset = None;
+            prev_final = 0;
+            continue;
+        };
+        let mut kept_fin = fin;
+        let mut moved: Option<&'static str> = None;
+        if fin != 0 {
+            match syl.get(i + 1).copied().flatten().map(|(ni, _, _)| ni) {
+                Some(11) => {
+                    let (left, moved_to) = liaison(fin);
+                    kept_fin = left;
+                    moved = Some(moved_to);
+                }
+                Some(5) if fin == 4 => kept_fin = 8, // ㄴ + ㄹ → ll (신라 silla)
+                Some(5) | Some(2) | Some(6) => kept_fin = nasal_final(fin), // before ㄹ, ㄴ, ㅁ
+                _ => {}
+            }
+        }
+        let onset = match moved_onset.take() {
+            Some(o) => o,
+            None if init == 5 => match prev_final {
+                0 => "r",
+                4 | 8 => "l",
+                _ => "n",
+            },
+            None => INITIAL[init],
+        };
+        out.push_str(onset);
+        out.push_str(MEDIAL[med]);
+        out.push_str(FINAL[kept_fin]);
+        moved_onset = moved;
+        prev_final = kept_fin;
+    }
+    out
 }
 
 /// The Japanese-script lyrics for a track whose lyrics came back in romaji.
@@ -1107,9 +1626,79 @@ pub async fn find_japanese(q: Query) -> Lyrics {
     }
 }
 
+/// The Korean-script lyrics for a track whose lyrics came back in romaja.
+/// Cached on disk.
+pub async fn find_korean(q: Query) -> Lyrics {
+    let cache = cache_file(&q.path, "ko");
+    if let Some(r) = std::fs::read_to_string(&cache).ok().and_then(|s| serde_json::from_str::<Record>(&s).ok()) {
+        return r.into_lyrics();
+    }
+    match fetch_korean(&q).await {
+        Ok(Some(record)) => {
+            store(&cache, &record);
+            record.into_lyrics()
+        }
+        Ok(None) => Lyrics::NotFound,
+        Err(e) => Lyrics::Error(e),
+    }
+}
+
+/// Share of the non-empty lyric lines that contain Hangul.
+fn korean_line_share(lyrics: &str) -> f32 {
+    let lines: Vec<&str> = lyrics
+        .lines()
+        .map(|l| l.rsplit(']').next().unwrap_or(l).trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return 0.0;
+    }
+    let korean = lines.iter().filter(|l| l.chars().any(is_korean_char)).count();
+    korean as f32 / lines.len() as f32
+}
+
+async fn fetch_korean(q: &Query) -> Result<Option<Record>, String> {
+    let secs = q.duration.as_secs_f64();
+    let terms = search_candidates(&q.title, &q.artist);
+    for (artist, title) in terms.iter().take(3) {
+        let query = format!("{artist} {title}");
+        let Some(body) = lrclib_get("search", &[("q", query.trim())]).await? else { continue };
+        let list: Vec<Record> =
+            serde_json::from_str(&body).map_err(|e| format!("unexpected LRCLIB response: {e}"))?;
+        let korean: Vec<Record> = list
+            .into_iter()
+            .filter(|r| korean_line_share(r.synced_lyrics.as_deref().or(r.plain_lyrics.as_deref()).unwrap_or("")) > 0.0)
+            .collect();
+        if let Some(found) = pick(korean, secs, title) {
+            return Ok(Some(check_timing(found, secs)));
+        }
+    }
+    // By name alone, for uploads filed under the original artist.
+    let mut tried: Vec<String> = Vec::new();
+    for (_, title) in &terms {
+        let norm = normalize(title);
+        if norm.is_empty() || tried.contains(&norm) || tried.len() >= 2 {
+            continue;
+        }
+        tried.push(norm);
+        let Some(body) = lrclib_get("search", &[("track_name", title.as_str())]).await? else { continue };
+        let list: Vec<Record> =
+            serde_json::from_str(&body).map_err(|e| format!("unexpected LRCLIB response: {e}"))?;
+        let hangul: Vec<Record> = list
+            .into_iter()
+            .filter(|r| korean_line_share(r.synced_lyrics.as_deref().or(r.plain_lyrics.as_deref()).unwrap_or("")) >= 0.3)
+            .collect();
+        if let Some(found) = pick_by_name(hangul, secs, title, false) {
+            return Ok(Some(check_timing(found, secs)));
+        }
+    }
+    Ok(None)
+}
+
 async fn fetch_japanese(q: &Query) -> Result<Option<Record>, String> {
     let secs = q.duration.as_secs_f64();
-    let (artist, title) = search_terms(&q.title, &q.artist);
+    let terms = search_candidates(&q.title, &q.artist);
+    let (artist, title) = terms.first().cloned().unwrap_or_else(|| (clean_artist(&q.artist), q.title.trim().to_string()));
     let query = format!("{artist} {title}");
     let Some(body) = lrclib_get("search", &[("q", query.trim())]).await? else {
         return Ok(None);
@@ -1194,6 +1783,13 @@ fn cache_file(audio: &Path, kind: &str) -> PathBuf {
 
 fn store_cache(audio: &Path, record: &Record) {
     store(&cache_path(audio), record);
+}
+
+/// Forgets cached lyrics for a track (its main lookup and alternate scripts).
+pub fn clear_cache(audio: &Path) {
+    for kind in ["", "romaji", "ja", "ko"] {
+        let _ = std::fs::remove_file(cache_file(audio, kind));
+    }
 }
 
 fn store(path: &Path, record: &Record) {
@@ -1289,6 +1885,51 @@ mod tests {
         assert_eq!(terms("Some Song - Cover", "X"), pair("X", "Some Song"));
         assert_eq!(terms("Some Song covered by Someone", "X"), pair("X", "Some Song"));
         assert_eq!(terms("ある歌 歌ってみた", "X"), pair("X", "ある歌"));
+        // YouTube titles with the artist and decorations in different places
+        // (these four songs found no lyrics before).
+        assert_eq!(terms("ILLIT (아일릿) ‘It’s Me’ Official MV", "HYBE LABELS, ILLIT"), pair("ILLIT", "It's Me"));
+        assert_eq!(terms("YENA (최예나) - 캐치 캐치 (Catch Catch) MV", "STONE MUSIC"), pair("YENA", "Catch Catch"));
+        assert_eq!(
+            terms("【MV】鈴木雅之『DADDY ! DADDY ! DO ! feat. 鈴木愛理』TVアニメ「かぐや様」OP主題歌", "Sony Music Japan"),
+            pair("鈴木雅之", "DADDY ! DADDY ! DO !")
+        );
+        let original = "Original Me (原色) - Astra Yao Ultimate Song | HOYO-MiX Official Chinese Pinyin English Lyrics";
+        let found = search_candidates(original, "Yxelixi");
+        assert!(found.contains(&pair("HOYO-MiX", "Original Me")));
+        assert_eq!(found[0], pair("Yxelixi", "Original Me"));
+    }
+
+    #[test]
+    fn detects_korean_and_keeps_chinese_out_of_japanese_script() {
+        assert!(has_korean("겉으로 봐서는 날 몰라요"));
+        assert!(has_korean("ILLIT (아일릿)"));
+        assert!(!has_korean("yozora ni hikaru"));
+        // Chinese lyrics are not Japanese script: no kanji-only romaji switch.
+        let chinese = "Stars 被湮滅在霓虹的夜\n視線所及如同荒誕的謊言";
+        let lines: Vec<LyricLine> = chinese.lines().map(|t| LyricLine { time: Duration::ZERO, text: t.into() }).collect();
+        assert!(has_japanese(chinese));
+        assert!(!has_kana(chinese));
+        assert!(!lines_have_japanese_script(&lines));
+        assert_eq!(lines_script(&lines), None);
+        let korean: Vec<LyricLine> = "겉으로 봐서는 날 몰라요\nCatch my heart".lines()
+            .map(|t| LyricLine { time: Duration::ZERO, text: t.into() }).collect();
+        assert_eq!(lines_script(&korean), Some(Script::Korean));
+    }
+
+    #[test]
+    fn romanises_korean_by_rule() {
+        assert_eq!(hangul_to_romaja("사랑해"), "saranghae");
+        assert_eq!(hangul_to_romaja("안녕하세요"), "annyeonghaseyo");
+        // Liaison, nasalization and the ㄴ+ㄹ / double ㄹ changes.
+        assert_eq!(hangul_to_romaja("있어요"), "isseoyo");
+        assert_eq!(hangul_to_romaja("한국어"), "hangugeo");
+        assert_eq!(hangul_to_romaja("합니다"), "hamnida");
+        assert_eq!(hangul_to_romaja("신라"), "silla");
+        assert_eq!(hangul_to_romaja("빨리"), "ppalli");
+        // Non-Hangul is left as it is, and timing is kept.
+        let lines = vec![LyricLine { time: Duration::from_secs(5), text: "Ooh-ooh, 살짝쿵".into() }];
+        assert_eq!(romanize_korean(lines)[0].text, "Ooh-ooh, saljjakkung");
+        assert_eq!(romanize_korean(vec![LyricLine { time: Duration::from_secs(5), text: "네".into() }])[0].time, Duration::from_secs(5));
     }
 
     #[test]
@@ -1357,9 +1998,13 @@ mod tests {
 
     #[test]
     fn particles_are_spelled_as_sung() {
-        assert_eq!(spoken_particles("watashi ha  anata wo  mitsumeru"), "watashi wa anata o mitsumeru");
-        assert_eq!(spoken_particles("hana  wa saku"), "hana wa saku");
-        assert_eq!(spoken_particles("watashi no pa^ka^ niha"), "watashi no paakaa niha");
+        assert_eq!(spoken_particles("watashi ha  anata wo  mitsumeru", true), "watashi wa anata o mitsumeru");
+        assert_eq!(spoken_particles("hana  wa saku", true), "hana wa saku");
+        assert_eq!(spoken_particles("watashi no pa^ka^ niha", true), "watashi no paakaa niha");
+        // With MeCab the particles are already fixed, so English "ha"/"wo"/"he"
+        // words are left alone.
+        assert_eq!(spoken_particles("he said ha wo", false), "he said ha wo");
+        assert_eq!(spoken_particles("ta^ka^", false), "taakaa");
     }
 
     #[test]
@@ -1379,12 +2024,24 @@ mod tests {
                 Ruby { text: "川".into(), reading: Some("がわ".into()) },
             ]
         );
-        // Kana for romaji: verb ending kept on the verb, particle apart.
-        assert_eq!(mecab_kana(&lines[0]), "よぞら を ながめて");
+        // Kana for romaji: verb ending kept on the verb, particle apart, and
+        // を written as お (sung "o").
+        assert_eq!(mecab_kana(&lines[0]), "よぞら お ながめて");
         // Unknown words (no reading) are kept as they are.
         let unknown = parse_mecab("Love\t名詞\t固有名詞\t\nEOS\n");
         assert_eq!(unknown[0][0].reading, None);
         assert_eq!(mecab_kana(&unknown[0]), "Love");
+        // Particles sung differently from their spelling: は → わ, へ → え;
+        // greetings and auxiliary verbs stay attached.
+        let out = "学校\t名詞\t一般\tガッコウ\nへ\t助詞\t格助詞\tヘ\n思う\t動詞\t自立\tオモウ\nEOS\n\
+                   愛し\t動詞\t自立\tアイシ\nてる\t動詞\t非自立\tテル\nEOS\n\
+                   こんにちは\t感動詞\t一般\tコンニチハ\nEOS\n\
+                   これ\t名詞\t代名詞\tコレ\nは\t助詞\t係助詞\tハ\nEOS\n";
+        let lines = parse_mecab(out);
+        assert_eq!(mecab_kana(&lines[0]), "がっこう え おもう");
+        assert_eq!(mecab_kana(&lines[1]), "あいしてる");
+        assert_eq!(mecab_kana(&lines[2]), "こんにちわ");
+        assert_eq!(mecab_kana(&lines[3]), "これ わ");
     }
 
     #[test]

@@ -46,15 +46,20 @@ Japanese music.
   Click a line to jump there, or scroll to look around: it follows the song again 10 seconds after you
   stop. Drag the panel edge to resize it.
 - Lyrics come from a `.lrc` file next to the song, the file's embedded lyrics, or [LRCLIB](https://lrclib.net).
-  Lookups understand YouTube-style titles (`【Artist】Song (Official Video)`) and covers (`歌ってみた`, `Cover`).
+  Lookups understand YouTube-style titles (`【Artist】Song (Official Video)`, `Artist (아티스트) ‘Song’ Official MV`,
+  `Artist『Song』…`) and covers (`歌ってみた`, `Cover`).
 - **Per-song timing fix**: if lyrics run early or late, right-click the line being sung, or nudge with `[` / `]`.
   The adjustment is remembered.
 - Uploads with a translation woven in are skipped when a clean version exists.
 
-**Japanese**
-- **Furigana** above every kanji, using MeCab's grammar-aware readings (kakasi as a fallback).
-- **Japanese ⇄ Romaji switch** in the lyrics panel. Both versions share the same timing, so switching
-  never moves the highlighted line.
+**Japanese and Korean**
+- **Furigana** above every kanji, using MeCab's grammar-aware readings (kakasi as a fallback), with readings
+  spaced so they never overlap each other.
+- **Japanese ⇄ Romaji switch** in the lyrics panel: particles are written as sung (は *wa*, へ *e*, を *o*),
+  auxiliaries stay on their verb (愛してる *aishiteru*) and a verified human romaji upload is preferred when
+  one exists. Both versions share the same timing, so switching never moves the highlighted line.
+- **Korean lyrics** load from LRCLIB like Japanese ones, and a **Romaja** switch romanises Hangul by rule
+  (Revised Romanization, with liaison and nasalization).
 
 **Look and feel**
 - Rounded, evenly spaced cards with an adjustable corner radius, plus optional glass (translucent) panels.
@@ -74,6 +79,10 @@ Japanese music.
   Songs you already have are linked, and missing ones are downloaded.
 - Plays MP3, FLAC, OGG, Opus, WAV, AAC, M4A, AIFF and more. Browse by artist, album or genre.
 - Liked songs, play counts, Recently Played and Most Played lists, multi-select and a tag editor.
+- **Deleting songs** (`Delete` or right-click → **Delete song…**; `X` in the terminal client) moves the
+  file and its `.lrc` into a 3-day backup dump (`~/.local/share/lavanda/deleted/`) instead of erasing it.
+  After 3 days it is removed for good. Adding the song back before then — from YouTube search, a link
+  or a playlist import — restores it from the dump instead of downloading it again.
 
 **Desktop**
 - **System tray icon** with play/pause, next, previous and a song tooltip.
@@ -195,9 +204,9 @@ or from `cover.jpg` / `folder.jpg` next to it.
 the same name as the song next to it. If the lyrics are early or late, right-click the line that is being
 sung right now; the offset is saved for that song.
 
-**Japanese songs.** Use the **Romaji** switch at the top of the lyrics panel. Japanese mode shows furigana
-over the kanji. Install MeCab for the most accurate readings: without it, kakasi is used, which
-sometimes misreads conjugated verbs and set phrases.
+**Japanese and Korean songs.** Use the **Romaji** / **Romaja** switch at the top of the lyrics panel.
+Japanese mode shows furigana over the kanji. Install MeCab for the most accurate readings: without it,
+kakasi is used, which sometimes misreads conjugated verbs and set phrases. Korean is romanised by rule.
 
 **YouTube.** Press `y`, type a search and press Enter. Pick a result with `↑` / `↓` or a click to see its
 cover, then press Enter or **Download** to download it into your library.
@@ -228,6 +237,7 @@ background (colour, gradient, image or blurred album cover), cover size and visu
 | `↑` / `↓`, `Enter` | move, play | | `c` / `a` | new playlist / add to playlist |
 | `/` | clear the search | | `l` | like |
 | `F5` | rescan library | | `e` | edit tags |
+| `Delete` | delete selected song(s) (3-day backup) | | | |
 | `Ctrl+,` | settings | | `?` | all shortcuts |
 
 Mouse: double-click a track to play it, right-click for context menus, `Ctrl+Click` / `Shift+Click` to
@@ -250,12 +260,13 @@ with 24-bit colour, including SSH apps on phones, and adapts to the size of the 
 | Key | Action | | Key | Action |
 |---|---|---|---|---|
 | `Space` | play / pause | | `k` | lyrics pane |
-| `n` / `p` | next / previous | | `j` | Japanese ⇄ romaji |
+| `n` / `p` | next / previous | | `j` | Japanese / Korean ⇄ romaji |
 | `←` / `→` | seek (`Shift`: 30 s) | | `g` | furigana on / off |
 | `+` / `-` | volume | | `[` / `]`, `0` | lyrics earlier / later, reset |
 | `s` / `r` | shuffle / repeat this song | | `S` | sync the selected lyric line to now |
 | `Enter` | play / open artist, album… | | `c` / `a` / `d` | new playlist / add / remove song |
 | `Esc` / `⌫` | back, clear search | | `R` / `D` | rename / delete playlist |
+| `X` | delete song (3-day backup dump) | | | |
 | `/` | search | | `x` / `i` | export / import playlist (CSV) |
 | `Tab`, `1` `2` `3` | switch pane | | `y` | YouTube search and download |
 | `t` | now-playing view | | `o` / `O` | play on your phone ⇄ this computer / show the phone code |

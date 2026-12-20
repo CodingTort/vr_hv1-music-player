@@ -44,6 +44,33 @@ const HOVER: f32 = 0.7;
 /// Furigana size relative to the lyrics, and the row height that fits it.
 const RUBY_SCALE: f32 = 0.5;
 const RUBY_LINE_HEIGHT: f32 = 2.0;
+/// Smallest gap kept between two furigana readings that would touch.
+const RUBY_GAP: f32 = 3.0;
+
+/// Shifts readings horizontally so none overlaps its neighbour: each starts
+/// at its preferred left edge when it fits, is pushed right past the previous
+/// reading otherwise, and the row is pulled back inside the line from the
+/// right if it overflows. `items` are (wanted left, width) in text order;
+/// returns the left edge of each.
+fn place_readings(items: &[(f32, f32)], line_left: f32, line_right: f32) -> Vec<f32> {
+    let n = items.len();
+    let mut xs = vec![0.0f32; n];
+    let mut right = line_left;
+    for (i, &(want, width)) in items.iter().enumerate() {
+        let x = want.max(right);
+        xs[i] = x;
+        right = x + width + RUBY_GAP;
+    }
+    if n > 0 && xs[n - 1] + items[n - 1].1 > line_right {
+        let mut left = line_right;
+        for i in (0..n).rev() {
+            let x = xs[i].min(left - items[i].1).max(line_left);
+            xs[i] = x;
+            left = x - RUBY_GAP;
+        }
+    }
+    xs
+}
 
 pub struct LyricsView<'a> {
     lines: &'a [LyricLine],
@@ -370,14 +397,55 @@ where
                 let at = Point::new(bounds.x + PADDING, y);
                 let color = theme::with_alpha(self.color, alpha);
                 renderer.fill_paragraph(&laid.base, at, color, clip);
-                // Each reading centred over its kanji, just above the
-                // glyphs (which sit in the middle of their tall row).
+                // Each reading centred over its kanji, just above the glyphs
+                // (which sit in the middle of their tall row). Readings that
+                // would overlap a neighbour are shifted apart.
+                let mut places: Vec<Option<(f32, f32, f32)>> = Vec::with_capacity(laid.readings.len());
                 for (piece, reading) in &laid.readings {
-                    let Some(kanji) = laid.base.span_bounds(*piece).into_iter().next() else { continue };
+                    let Some(kanji) = laid.base.span_bounds(*piece).into_iter().next() else {
+                        places.push(None);
+                        continue;
+                    };
                     let size = reading.min_bounds();
                     let glyph_top = kanji.y + (kanji.height - self.text_size) / 2.0;
                     let x = at.x + kanji.x + (kanji.width - size.width) / 2.0;
-                    renderer.fill_paragraph(reading.raw(), Point::new(x, at.y + glyph_top - size.height), color, clip);
+                    places.push(Some((x, at.y + glyph_top - size.height, size.width)));
+                }
+                let line_left = at.x;
+                let line_right = at.x + (bounds.width - 2.0 * PADDING).max(1.0);
+                let mut i = 0;
+                while i < places.len() {
+                    let Some((_, y0, _)) = places[i] else {
+                        i += 1;
+                        continue;
+                    };
+                    let mut end = i + 1;
+                    while end < places.len() {
+                        match places[end] {
+                            Some((_, y, _)) if (y - y0).abs() < 1.0 => end += 1,
+                            Some(_) => break,
+                            None => end += 1,
+                        }
+                    }
+                    let idxs: Vec<usize> = (i..end).filter(|&k| places[k].is_some()).collect();
+                    let items: Vec<(f32, f32)> = idxs
+                        .iter()
+                        .map(|&k| {
+                            let p = places[k].unwrap();
+                            (p.0, p.2)
+                        })
+                        .collect();
+                    for (k, x) in idxs.into_iter().zip(place_readings(&items, line_left, line_right)) {
+                        if let Some(p) = &mut places[k] {
+                            p.0 = x;
+                        }
+                    }
+                    i = end;
+                }
+                for ((_, reading), place) in laid.readings.iter().zip(&places) {
+                    if let Some(&(x, y, _)) = place.as_ref() {
+                        renderer.fill_paragraph(reading.raw(), Point::new(x, y), color, clip);
+                    }
                 }
             }
         }
@@ -485,6 +553,21 @@ mod tests {
         // Lyrics delayed by 12 s: at 0:20 the line timed 0:08 is the one sung.
         let lines = [line(5), line(8), line(15)];
         assert_eq!(active_line(&lines, shift(s(20), -12.0)), Some(1));
+    }
+
+    #[test]
+    fn readings_never_overlap() {
+        // Two readings that would touch are pushed apart.
+        assert_eq!(place_readings(&[(10.0, 20.0), (20.0, 20.0)], 0.0, 200.0), vec![10.0, 33.0]);
+        // Readings with room around them stay centred over their kanji.
+        assert_eq!(place_readings(&[(0.0, 10.0), (50.0, 10.0)], 0.0, 200.0), vec![0.0, 50.0]);
+        // A row running past the right edge is pulled back inside it.
+        let xs = place_readings(&[(80.0, 20.0), (90.0, 20.0)], 0.0, 100.0);
+        assert_eq!(xs, vec![57.0, 80.0]);
+        assert!(xs[0] + 20.0 + RUBY_GAP <= xs[1]);
+        // One reading sticking out at the right is clamped to the line.
+        assert_eq!(place_readings(&[(95.0, 20.0)], 0.0, 100.0), vec![80.0]);
+        assert!(place_readings(&[], 0.0, 100.0).is_empty());
     }
 
     #[test]

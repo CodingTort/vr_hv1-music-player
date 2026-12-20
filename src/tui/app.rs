@@ -40,6 +40,7 @@ pub enum Rescan {
     Manual,
     AfterDownload,
     AfterImport,
+    AfterDelete,
 }
 
 // ── Navigation ───────────────────────────────────────────────────────────────
@@ -229,6 +230,8 @@ pub enum Modal {
     Prompt(Prompt),
     AddToPlaylist { path: PathBuf, cursor: usize },
     ConfirmDelete(String),
+    /// Songs (path, title) waiting for the delete confirmation.
+    ConfirmDeleteSongs(Vec<(PathBuf, String)>),
     YouTube(YtDialog),
     Tags(TagEditor),
     Settings(Settings),
@@ -710,7 +713,7 @@ impl App {
                 let n = self.tracks.len();
                 self.info(format!("Library rescanned: {n} songs"));
             }
-            Rescan::AfterDownload => {}
+            Rescan::AfterDownload | Rescan::AfterDelete => {}
             Rescan::AfterImport => self.finish_import(),
         }
     }
@@ -1034,22 +1037,38 @@ impl App {
 
     /// Japanese by its lyrics or by its title/artist.
     pub fn is_japanese_song(&self, track: &Track) -> bool {
-        use crate::lyrics::{has_japanese, lines_have_japanese, lines_look_like_romaji};
+        use crate::lyrics::{has_kana, lines_have_japanese_script, lines_look_like_romaji};
         let lyrics_jp = match self.lyrics.get(&track.path) {
-            Some(Lyrics::Synced(l) | Lyrics::Plain(l)) => lines_have_japanese(l) || lines_look_like_romaji(l),
+            Some(Lyrics::Synced(l) | Lyrics::Plain(l)) => lines_have_japanese_script(l) || lines_look_like_romaji(l),
             _ => false,
         };
-        lyrics_jp || has_japanese(&format!("{} {}", track.title, track.artist))
+        lyrics_jp || has_kana(&format!("{} {}", track.title, track.artist))
     }
 
-    /// `Some(true)`: show romaji made from these lyrics; `Some(false)`: show
-    /// Japanese found for romaji lyrics; `None`: the lyrics are right as they are.
+    /// Korean by its lyrics or by its title/artist.
+    pub fn is_korean_song(&self, track: &Track) -> bool {
+        use crate::lyrics::{has_korean, lines_have_korean};
+        let lyrics_ko = matches!(
+            self.lyrics.get(&track.path),
+            Some(Lyrics::Synced(l) | Lyrics::Plain(l)) if lines_have_korean(l)
+        );
+        lyrics_ko || has_korean(&format!("{} {}", track.title, track.artist))
+    }
+
+    /// Whether the script switch applies to this song at all.
+    pub fn has_script_switch(&self, track: &Track) -> bool {
+        self.is_japanese_song(track) || self.is_korean_song(track)
+    }
+
+    /// `Some(true)`: show romaji/romaja made from these lyrics; `Some(false)`:
+    /// show the original (Japanese or Korean) found for romaji lyrics;
+    /// `None`: the lyrics are right as they are.
     fn wanted_alt(&self, track: &Track) -> Option<bool> {
         let Some(Lyrics::Synced(lines) | Lyrics::Plain(lines)) = self.lyrics.get(&track.path) else { return None };
-        let japanese = crate::lyrics::lines_have_japanese(lines);
-        if self.romaji && japanese {
+        let native = crate::lyrics::lines_script(lines).is_some();
+        if self.romaji && native {
             Some(true)
-        } else if !self.romaji && !japanese && self.is_japanese_song(track) {
+        } else if !self.romaji && !native && self.has_script_switch(track) {
             Some(false)
         } else {
             None
@@ -1061,11 +1080,15 @@ impl App {
     pub fn shown_lyrics(&self, track: &Track) -> (Option<&Lyrics>, Option<String>) {
         let primary = self.lyrics.get(&track.path);
         let Some(romaji) = self.wanted_alt(track) else { return (primary, None) };
+        let korean = self.is_korean_song(track);
         match self.lyrics_alt.get(&track.path) {
             Some(alt @ (Lyrics::Synced(_) | Lyrics::Plain(_))) => (Some(alt), None),
             Some(Lyrics::Error(e)) => (primary, Some(e.clone())),
+            Some(_) if korean => (primary, Some("No Korean version on LRCLIB".into())),
             Some(_) => (primary, Some("No Japanese version on LRCLIB".into())),
+            None if romaji && korean => (primary, Some("Converting to romaja…".into())),
             None if romaji => (primary, Some("Converting to romaji…".into())),
+            None if korean => (primary, Some("Looking for the Korean lyrics…".into())),
             None => (primary, Some("Looking for the Japanese lyrics…".into())),
         }
     }
@@ -1140,18 +1163,24 @@ impl App {
 
     pub fn toggle_romaji(&mut self) {
         let Some(track) = self.current_track().cloned() else {
-            self.info("Play a Japanese song to switch between Japanese and romaji");
+            self.info("Play a Japanese or Korean song to switch between its script and romaji");
             return;
         };
-        if !self.is_japanese_song(&track) {
-            self.info("This song's lyrics aren't Japanese");
+        if !self.has_script_switch(&track) {
+            self.info("This song's lyrics aren't Japanese or Korean");
             return;
         }
+        let korean = self.is_korean_song(&track);
         self.romaji = !self.romaji;
         self.lyrics_rev += 1;
         self.save_state();
         self.ensure_lyrics();
-        self.info(if self.romaji { "Lyrics in romaji" } else { "Lyrics in Japanese" });
+        self.info(match (self.romaji, korean) {
+            (true, true) => "Lyrics in romaja",
+            (true, false) => "Lyrics in romaji",
+            (false, true) => "Lyrics in Korean",
+            (false, false) => "Lyrics in Japanese",
+        });
     }
 
     pub fn toggle_furigana(&mut self) {
@@ -1493,6 +1522,52 @@ impl App {
         self.rebuild_nav();
         self.refresh_items();
         self.info(format!("Deleted “{name}”"));
+    }
+
+    /// Moves songs (path, title) into the 3-day backup dump and drops them
+    /// from the library, the queue and the playlists.
+    pub fn delete_songs(&mut self, items: Vec<(PathBuf, String)>) {
+        let mut deleted = Vec::new();
+        let mut errors = Vec::new();
+        for (path, title) in &items {
+            let track = self.tracks.iter().find(|t| &t.path == path);
+            let artist = track.map(|t| t.artist.clone()).unwrap_or_default();
+            let yt_id = track.and_then(|t| t.yt_id.clone());
+            match crate::deleted::move_to_dump(path, title, &artist, yt_id.as_deref()) {
+                Ok(_) => deleted.push(path.clone()),
+                Err(e) => errors.push(e),
+            }
+        }
+        if deleted.is_empty() {
+            if let Some(e) = errors.first() {
+                self.error(format!("Couldn't delete: {e}"));
+            }
+            return;
+        }
+        crate::persist::forget(&deleted);
+        // Stop the music if the playing song was deleted.
+        let current_path = self.current.and_then(|i| self.tracks.get(i).map(|t| t.path.clone()));
+        if current_path.as_ref().is_some_and(|p| deleted.contains(p)) {
+            self.player.send(crate::audio::AudioCommand::Stop);
+            if let Some(phone) = &self.phone {
+                phone.command(crate::phone::Cmd::Pause);
+            }
+            self.state = crate::audio::PlaybackState::Stopped;
+            self.current = None;
+            self.queue.clear();
+            self.queue_pos = 0;
+        }
+        let remaining: Vec<Track> = self.tracks.iter().filter(|t| !deleted.contains(&t.path)).cloned().collect();
+        self.on_scanned(remaining, Rescan::AfterDelete);
+        let n = deleted.len();
+        if let Some(e) = errors.first() {
+            self.error(format!("Moved {n} to the backup dump; {} failed: {e}", errors.len()));
+        } else {
+            self.info(format!(
+                "Moved {n} song{} to the backup dump (deleted for good after 3 days)",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
     }
 
     fn export_playlist(&mut self, name: &str, path: &str) {

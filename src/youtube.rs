@@ -214,6 +214,19 @@ fn to_results(entries: Vec<RawEntry>) -> Vec<YtResult> {
         .collect()
 }
 
+/// The YouTube video id in a watch, youtu.be, shorts or embed link.
+fn youtube_id(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = url
+        .split_once("v=")
+        .map(|(_, r)| r)
+        .or_else(|| url.split_once("youtu.be/").map(|(_, r)| r))
+        .or_else(|| url.split_once("/shorts/").map(|(_, r)| r))
+        .or_else(|| url.split_once("/embed/").map(|(_, r)| r))?;
+    let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(11).collect();
+    (id.len() == 11).then_some(id)
+}
+
 /// Whether the search box holds a link rather than words to search for.
 pub fn looks_like_url(text: &str) -> bool {
     let t = text.trim();
@@ -320,6 +333,13 @@ pub async fn thumbnail(id: String) -> Option<Vec<u8>> {
 /// triggers a library rescan regardless — lavanda reads the tags, not the
 /// filename.
 pub async fn download(url: &str) -> Result<Option<PathBuf>, String> {
+    // A song deleted in the last 3 days comes back from the backup dump
+    // instead of being downloaded again.
+    if let Some(id) = youtube_id(url) {
+        if let Some(path) = crate::deleted::restore_by_yt_id(&id) {
+            return Ok(Some(path));
+        }
+    }
     let cfg = crate::config::get();
     if let Some(err) = preflight(cfg) {
         return Err(err);
@@ -413,6 +433,19 @@ pub async fn download(url: &str) -> Result<Option<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_ids_are_found_in_links() {
+        for link in [
+            "https://www.youtube.com/watch?v=abcdefghijk",
+            "https://music.youtube.com/watch?v=abcdefghijk&list=PL123",
+            "https://youtu.be/abcdefghijk",
+            "https://www.youtube.com/shorts/abcdefghijk",
+        ] {
+            assert_eq!(youtube_id(link).as_deref(), Some("abcdefghijk"), "{link}");
+        }
+        assert_eq!(youtube_id("https://example.com/no-id"), None);
+    }
 
     #[test]
     fn links_are_told_apart_from_searches() {

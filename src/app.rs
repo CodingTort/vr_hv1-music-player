@@ -349,6 +349,12 @@ pub enum Message {
     /// The playing track's lyrics in the other script (romaji or Japanese).
     LyricsAltLoaded(PathBuf, crate::lyrics::Lyrics),
 
+    // Delete songs (moved to the 3-day backup dump first)
+    DeleteTracks(Vec<Track>),
+    ConfirmDeleteTracks,
+    CancelDeleteTracks,
+    PurgeDeleted,
+
     // Open local folder
     OpenLocalFolder(PathBuf),
     // Settings
@@ -438,6 +444,9 @@ pub struct AppState {
 
     // Context menu
     pub show_context_menu: Option<ContextMenuTarget>,
+
+    // Songs waiting for the delete confirmation
+    pending_delete: Option<Vec<Track>>,
 
     // Hidden items
     pub hidden_artists_albums: Vec<(String, bool)>,
@@ -536,6 +545,7 @@ pub struct AppState {
 
 impl AppState {
     fn new() -> (Self, Task<Message>) {
+        crate::deleted::purge_expired();
         let mut audio = AudioPlayer::spawn();
         let audio_events = Arc::new(Mutex::new(Some(audio.take_events())));
 
@@ -611,6 +621,7 @@ impl AppState {
             playlist_dialog: None,
             yt_dialog: None,
             show_context_menu: None,
+            pending_delete: None,
             hidden_artists_albums: hidden,
             playlist_height: 141.0,
             playlist_height_initialized: false,
@@ -688,26 +699,42 @@ impl AppState {
     /// Whether the romaji switch applies to this track: its lyrics are in
     /// Japanese or in romaji, or its tags are in Japanese.
     pub fn is_japanese_song(&self, track: &Track) -> bool {
-        use crate::lyrics::{has_japanese, lines_have_japanese, lines_look_like_romaji, Lyrics};
+        use crate::lyrics::{has_kana, lines_have_japanese_script, lines_look_like_romaji, Lyrics};
         let lyrics_jp = match self.lyrics.get(&track.path) {
-            Some(Lyrics::Synced(l) | Lyrics::Plain(l)) => lines_have_japanese(l) || lines_look_like_romaji(l),
+            Some(Lyrics::Synced(l) | Lyrics::Plain(l)) => lines_have_japanese_script(l) || lines_look_like_romaji(l),
             _ => false,
         };
-        lyrics_jp || has_japanese(&format!("{} {}", track.title, track.artist))
+        lyrics_jp || has_kana(&format!("{} {}", track.title, track.artist))
     }
 
-    /// `Some(true)` when the panel should show romaji made from these
-    /// lyrics, `Some(false)` when it should show Japanese found for romaji
-    /// lyrics, `None` when the looked-up lyrics are already right.
+    /// Whether the romaji switch applies to this track: its lyrics are in
+    /// Korean or in romaja, or its tags are in Korean.
+    pub fn is_korean_song(&self, track: &Track) -> bool {
+        use crate::lyrics::{has_korean, lines_have_korean, Lyrics};
+        let lyrics_ko = matches!(
+            self.lyrics.get(&track.path),
+            Some(Lyrics::Synced(l) | Lyrics::Plain(l)) if lines_have_korean(l)
+        );
+        lyrics_ko || has_korean(&format!("{} {}", track.title, track.artist))
+    }
+
+    /// Whether the lyrics panel offers the script switch for this song.
+    pub fn has_script_switch(&self, track: &Track) -> bool {
+        self.is_japanese_song(track) || self.is_korean_song(track)
+    }
+
+    /// `Some(true)` when the panel should show romaji/romaja made from these
+    /// lyrics, `Some(false)` when it should show the original (Japanese or
+    /// Korean) found for romaji lyrics, `None` when the lyrics are right.
     fn wanted_alt(&self, track: &Track) -> Option<bool> {
-        use crate::lyrics::{lines_have_japanese, Lyrics};
+        use crate::lyrics::{lines_script, Lyrics};
         let Some(Lyrics::Synced(lines) | Lyrics::Plain(lines)) = self.lyrics.get(&track.path) else {
             return None;
         };
-        let japanese = lines_have_japanese(lines);
-        if self.lyrics_romaji && japanese {
+        let native = lines_script(lines).is_some();
+        if self.lyrics_romaji && native {
             Some(true)
-        } else if !self.lyrics_romaji && !japanese && self.is_japanese_song(track) {
+        } else if !self.lyrics_romaji && !native && self.has_script_switch(track) {
             Some(false)
         } else {
             None
@@ -720,11 +747,15 @@ impl AppState {
         use crate::lyrics::Lyrics;
         let primary = self.lyrics.get(&track.path);
         let Some(romaji) = self.wanted_alt(track) else { return (primary, None) };
+        let korean = self.is_korean_song(track);
         match self.lyrics_alt.get(&track.path) {
             Some(alt @ (Lyrics::Synced(_) | Lyrics::Plain(_))) => (Some(alt), None),
             Some(Lyrics::Error(e)) => (primary, Some(e.clone())),
+            Some(_) if korean => (primary, Some("No Korean version on LRCLIB".into())),
             Some(_) => (primary, Some("No Japanese version on LRCLIB".into())),
+            None if romaji && korean => (primary, Some("Converting to romaja…".into())),
             None if romaji => (primary, Some("Converting to romaji…".into())),
+            None if korean => (primary, Some("Looking for the Korean lyrics…".into())),
             None => (primary, Some("Looking for the Japanese lyrics…".into())),
         }
     }
@@ -2393,10 +2424,12 @@ impl AppState {
                 let has_shortcuts = self.show_shortcuts;
                 let has_settings = self.show_settings;
                 let has_context_menu = self.show_context_menu.is_some();
+                let has_delete_confirm = self.pending_delete.is_some();
                 let ctrl = self.modifiers.control() || self.modifiers.command();
 
                 match key {
                     Key::Named(Named::Escape) => {
+                        if has_delete_confirm { return Task::done(Message::CancelDeleteTracks); }
                         if has_settings { return Task::done(Message::CloseSettings); }
                         if has_yt_dialog { return Task::done(Message::CloseYtSearch); }
                         if has_shortcuts { return Task::done(Message::CloseShortcuts); }
@@ -2447,6 +2480,24 @@ impl AppState {
                     Key::Named(Named::ArrowUp) => return Task::done(Message::KeyboardArrowUp),
                     Key::Named(Named::ArrowDown) => return Task::done(Message::KeyboardArrowDown),
                     Key::Named(Named::F5) => return Task::done(Message::RescanLibrary),
+                    Key::Named(Named::Delete)
+                        if !has_playlist_dialog
+                            && !has_tag_editor
+                            && !has_yt_dialog
+                            && !has_settings
+                            && !has_shortcuts
+                            && !has_context_menu
+                            && !has_delete_confirm =>
+                    {
+                        let tracks: Vec<Track> = if !self.selected_tracks.is_empty() {
+                            self.selected_tracks.clone()
+                        } else {
+                            self.selected_track.iter().cloned().collect()
+                        };
+                        if !tracks.is_empty() {
+                            return Task::done(Message::DeleteTracks(tracks));
+                        }
+                    }
                     Key::Character(ref c) if ctrl => {
                         if c.as_str() == "k" || c.as_str() == "K" {
                             return if has_shortcuts {
@@ -2463,7 +2514,7 @@ impl AppState {
                     // belong to its inputs, so library shortcuts must not fire.
                     // Returning from the whole arm would swallow these keys from
                     // the text input, so just fall through to no-op.
-                    Key::Character(ref _c) if has_yt_dialog || has_settings => {}
+                    Key::Character(ref _c) if has_yt_dialog || has_settings || has_delete_confirm => {}
                     Key::Character(ref c) if !has_playlist_dialog && !has_tag_editor => {
                         match c.as_str() {
                             "n" | "N" => return Task::done(Message::NextTrack),
@@ -2489,6 +2540,73 @@ impl AppState {
                     }
                     _ => {}
                 }
+                Task::none()
+            }
+
+            // ── Delete songs (3-day backup dump) ─────────────────────────────
+
+            Message::DeleteTracks(tracks) => {
+                self.show_context_menu = None;
+                if !tracks.is_empty() {
+                    self.pending_delete = Some(tracks);
+                }
+                Task::none()
+            }
+
+            Message::CancelDeleteTracks => {
+                self.pending_delete = None;
+                Task::none()
+            }
+
+            Message::PurgeDeleted => {
+                crate::deleted::purge_expired();
+                Task::none()
+            }
+
+            Message::ConfirmDeleteTracks => {
+                let Some(tracks) = self.pending_delete.take() else { return Task::none() };
+                let mut deleted = Vec::new();
+                let mut failed = Vec::new();
+                for t in &tracks {
+                    match crate::deleted::move_to_dump(&t.path, &t.title, &t.artist, t.yt_id.as_deref()) {
+                        Ok(_) => deleted.push(t.path.clone()),
+                        Err(e) => failed.push(e),
+                    }
+                }
+                if !deleted.is_empty() {
+                    crate::persist::forget(&deleted);
+                    let gone = |p: &PathBuf| deleted.contains(p);
+                    // Stop the music if the playing song was one of them.
+                    if self.current_track.as_ref().is_some_and(|c| gone(&c.path)) {
+                        self.audio.send(AudioCommand::Stop);
+                        self.playback_state = PlaybackState::Stopped;
+                        self.current_track = None;
+                        self.position = Duration::ZERO;
+                        self.duration = Duration::ZERO;
+                        self.send_mpris(MprisUpdate::Status(PlaybackStatus::Stopped));
+                    }
+                    self.queue.retain(|t| !gone(&t.path));
+                    self.all_tracks.retain(|t| !gone(&t.path));
+                    self.selected_tracks.retain(|t| !gone(&t.path));
+                    if self.selected_track.as_ref().is_some_and(|t| gone(&t.path)) {
+                        self.selected_track = None;
+                    }
+                    self.update_filtered_tracks();
+                    self.persist_state();
+                }
+                let msg = match (deleted.len(), failed.len()) {
+                    (n, 0) => format!(
+                        "Moved {n} song{} to the backup dump (deleted for good after 3 days)",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    (0, f) => format!("Couldn't delete {f} song{}: {}", if f == 1 { "" } else { "s" }, failed[0]),
+                    (n, f) => format!(
+                        "Moved {n} song{} to the backup dump; {f} failed: {}",
+                        if n == 1 { "" } else { "s" },
+                        failed[0]
+                    ),
+                };
+                self.set_status(msg);
                 Task::none()
             }
 
@@ -2829,6 +2947,11 @@ impl AppState {
             view_stack = view_stack.push(self.shortcuts_modal_view());
         }
 
+        // Delete confirmation overlay
+        if let Some(ref tracks) = self.pending_delete {
+            view_stack = view_stack.push(self.delete_confirm_view(tracks));
+        }
+
         // Context menu overlay
         if let Some(ref target) = self.show_context_menu {
             view_stack = view_stack.push(self.context_menu_view(target));
@@ -2938,6 +3061,7 @@ impl AppState {
             row_item("←/→", "Seek backward / forward"),
             row_item("↑/↓", "Navigate track list"),
             row_item("Y", "Search YouTube & download"),
+            row_item("Del", "Delete selected song(s)"),
             row_item("F5", "Rescan library"),
             row_item("+ / -", "Volume up / down"),
             row_item("Ctrl+,", "Open settings"),
@@ -2968,6 +3092,67 @@ impl AppState {
             .into()
     }
 
+    fn delete_confirm_view(&self, tracks: &[Track]) -> Element<'_, Message> {
+        use iced::widget::button;
+
+        let n = tracks.len();
+        let heading = if n == 1 { "Delete song".to_string() } else { format!("Delete {n} songs") };
+        let what = if n == 1 {
+            format!("“{}” by {}", tracks[0].title, tracks[0].artist)
+        } else {
+            format!("{n} songs from your library")
+        };
+        let cancel = button(text("Cancel").size(13))
+            .on_press(Message::CancelDeleteTracks)
+            .padding([6, 14])
+            .style(iced::widget::button::secondary);
+        let confirm = button(text("Move to backup dump").size(13))
+            .on_press(Message::ConfirmDeleteTracks)
+            .padding([6, 14])
+            .style(iced::widget::button::danger);
+        let content = column![
+            row![
+                text(heading).size(18).font(crate::ui::icons::UI_FONT_BOLD).color(theme::red()),
+                Space::with_width(Length::Fill),
+                button(text(crate::ui::icons::ICON_CLOSE).font(crate::ui::icons::NERD_FONT_MONO).color(theme::red()).size(28))
+                    .on_press(Message::CancelDeleteTracks).style(iced::widget::button::text),
+            ]
+            .align_y(Alignment::Center),
+            Space::with_height(10),
+            text(format!("{what} will be moved to the backup dump."))
+                .size(13).color(theme::text()).shaping(iced::widget::text::Shaping::Advanced),
+            Space::with_height(6),
+            text("It is deleted for good after 3 days. Adding it back from YouTube or a playlist import before then restores it from the dump instead of downloading it again.")
+                .size(12).color(theme::subtext()).shaping(iced::widget::text::Shaping::Advanced),
+            Space::with_height(16),
+            row![Space::with_width(Length::Fill), cancel, Space::with_width(8), confirm]
+                .align_y(Alignment::Center),
+        ]
+        .spacing(4).padding(24);
+
+        let dialog = container(content)
+            .width(460)
+            .style(|_| iced::widget::container::Style {
+                background: Some(iced::Background::Color(theme::base())),
+                border: iced::Border { color: theme::red(), width: 1.0, radius: crate::ui::theme::corner_radius().into() },
+                shadow: iced::Shadow {
+                    color: theme::mantle(),
+                    offset: iced::Vector { x: 0.0, y: 4.0 },
+                    blur_radius: 12.0,
+                },
+                ..Default::default()
+            });
+
+        container(dialog)
+            .width(Length::Fill).height(Length::Fill)
+            .center_x(Length::Fill).center_y(Length::Fill)
+            .style(|_| iced::widget::container::Style {
+                background: Some(iced::Background::Color(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.6))),
+                ..Default::default()
+            })
+            .into()
+    }
+
     fn context_menu_view(&self, target: &ContextMenuTarget) -> Element<'_, Message> {
         use iced::widget::button;
 
@@ -2978,6 +3163,16 @@ impl AppState {
             iced::widget::button::Style {
                 background: if hovered { Some(iced::Background::Color(theme::with_alpha(theme::accent(), 0.2))) } else { None },
                 text_color: if hovered { theme::accent() } else { theme::text() },
+                border: iced::Border { radius: (crate::ui::theme::corner_radius() / 2.0).into(), ..Default::default() },
+                ..Default::default()
+            }
+        };
+
+        let danger_item_style = |_: &iced::Theme, status: iced::widget::button::Status| {
+            let hovered = matches!(status, iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed);
+            iced::widget::button::Style {
+                background: if hovered { Some(iced::Background::Color(theme::with_alpha(theme::red(), 0.2))) } else { None },
+                text_color: theme::red(),
                 border: iced::Border { radius: (crate::ui::theme::corner_radius() / 2.0).into(), ..Default::default() },
                 ..Default::default()
             }
@@ -3046,6 +3241,9 @@ impl AppState {
                     button(text("Open file folder").size(12))
                         .on_press(Message::OpenLocalFolder(track.path.clone()))
                         .style(item_style).padding([4, 8]).width(Length::Fill),
+                    button(text("Delete song…").size(12))
+                        .on_press(Message::DeleteTracks(vec![track.clone()]))
+                        .style(danger_item_style).padding([4, 8]).width(Length::Fill),
                 ].spacing(4).into();
                 for pl in &custom_playlists {
                     playlist_section = playlist_section.push(
@@ -3060,9 +3258,14 @@ impl AppState {
                 (format!("Song: {}", track.title), Some(extra), create)
             }
             ContextMenuTarget::MultipleTracks(tracks) => {
-                let extra: Element<Message> = button(text("Edit ID3 tags").size(12))
-                    .on_press(Message::OpenTagEditor(tracks.clone()))
-                    .style(item_style).padding([4, 8]).width(Length::Fill).into();
+                let extra: Element<Message> = column![
+                    button(text("Edit ID3 tags").size(12))
+                        .on_press(Message::OpenTagEditor(tracks.clone()))
+                        .style(item_style).padding([4, 8]).width(Length::Fill),
+                    button(text("Delete songs…").size(12))
+                        .on_press(Message::DeleteTracks(tracks.clone()))
+                        .style(danger_item_style).padding([4, 8]).width(Length::Fill),
+                ].spacing(4).into();
                 for pl in &custom_playlists {
                     playlist_section = playlist_section.push(
                         button(text(format!("  + {pl}")).size(12).shaping(iced::widget::text::Shaping::Advanced))
@@ -3158,6 +3361,7 @@ impl AppState {
             Subscription::run_with_id("tray-cmds", channel_stream(self.tray_cmds.clone(), Message::Tray)),
             Subscription::run_with_id("spectrum", channel_stream(self.spectrum_rx.clone(), Message::SpectrumData)),
             iced::time::every(Duration::from_secs(3)).map(|_| Message::CheckTheme),
+            iced::time::every(Duration::from_secs(3600)).map(|_| Message::PurgeDeleted),
             iced::keyboard::on_key_press(|key, _mods| Some(Message::KeyPressed(key))),
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {

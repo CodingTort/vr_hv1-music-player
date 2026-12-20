@@ -245,3 +245,21 @@ pub fn add_to_playlist(name: String, path: PathBuf) {
         }
     });
 }
+
+/// Drops every memory of these paths: favourites, play counts, playlists,
+/// recently played and lyric offsets (used when songs are deleted).
+pub fn forget(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let set: HashSet<&PathBuf> = paths.iter().collect();
+    write(|db| {
+        db.favorites.retain(|p| !set.contains(p));
+        db.play_counts.retain(|p, _| !set.contains(p));
+        for list in db.playlists.values_mut() {
+            list.retain(|p| !set.contains(p));
+        }
+        db.recently_played.retain(|(p, _)| !set.contains(p));
+        db.lyrics_offsets.retain(|p, _| !set.contains(p));
+    });
+}
