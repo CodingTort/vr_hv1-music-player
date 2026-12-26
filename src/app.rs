@@ -18,12 +18,17 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 pub use crate::audio::mpris::APP_NAME;
 use crate::audio::spectrum::Live;
 use crate::audio::{mpris, AudioCommand, AudioEvent, AudioPlayer, MprisCommand, MprisUpdate, PlaybackState};
+use crate::catalog::{self, Kind};
 use crate::clock::Clock;
 use crate::config::{self, Config};
-use crate::library::models::{Song, Track};
+use crate::defaults::Part;
+use crate::library::models::{same_name, Song, Track};
 use crate::library::{load_cover, scan_folder};
 use crate::lyrics::{self, Book, Query, Want};
 use crate::persist::{self, TableColumn};
+use crate::pictures::{self, Picture};
+use crate::ui::glide::{Arrangement, Glide};
+use crate::ui::views::sidebar::ICONS_WIDTH;
 use crate::ui::{icons, theme};
 use crate::video::{self, Pixels, Screen, Source};
 use crate::youtube::{Resolved, YtResult};
@@ -40,8 +45,10 @@ pub type SongRef = Arc<Song>;
 pub struct Group {
     pub name: String,
     pub count: usize,
-    /// The song whose cover stands for it.
+    /// What it is shown with: its picture, or else a song and its cover.
     pub cover: PathBuf,
+    /// Its picture, which may still have to be fetched.
+    pub picture: Option<Picture>,
     pub artist: String,
 }
 
@@ -84,6 +91,15 @@ impl Page {
     /// What this page's order is remembered under.
     fn key(&self) -> String {
         format!("{self:?}")
+    }
+
+    /// The album or genre it shows.
+    pub fn album_or_genre(&self) -> Option<(Kind, &str)> {
+        match self {
+            Page::Album(a) => Some((Kind::Album, a)),
+            Page::Genre(g) => Some((Kind::Genre, g)),
+            _ => None,
+        }
     }
 }
 
@@ -132,6 +148,8 @@ pub enum Dialog {
     Youtube(YtSearch),
     Tags(TagEditor),
     Delete(Vec<PathBuf>),
+    /// Deletes an album or genre.
+    DeleteGroup(Page),
     Shortcuts,
 }
 
@@ -264,6 +282,7 @@ pub enum Set {
     HomeSection(String, bool),
     HomeUp(String),
     Notifications(bool),
+    LookUp(bool),
     LyricsOnline(bool),
     LyricsSize(f32),
     LyricsCentered(bool),
@@ -277,6 +296,17 @@ pub enum Set {
     DownloadQuality(String),
     SeekStep(u64),
     BotDir(String),
+    /// Back to the defaults, and undoing that.
+    Revert(&'static [Part]),
+    UndoRevert,
+}
+
+/// The settings a "Revert to default" replaced, to undo it.
+pub struct Reverted {
+    pub parts: &'static [Part],
+    cfg: Config,
+    columns: Vec<TableColumn>,
+    widths: (f32, f32),
 }
 
 // ── Messages ──────────────────────────────────────────────────────────────────
@@ -314,6 +344,8 @@ pub enum Message {
     SearchIn(Field),
     FocusSearch,
     Resized(Size),
+    /// The window is drawn again, while the layout glides.
+    Frame(Instant),
     DragStart(Drag),
     DragTo(f32),
     DragEnd,
@@ -343,7 +375,17 @@ pub enum Message {
     CopyLink(String),
     AskDelete(Vec<PathBuf>),
     Delete,
-    PurgeDeleted,
+    /// The album or genre in the dialog; with its songs, if true.
+    DeleteGroup(bool),
+    BringBackDeleted,
+    /// The card of an artist or album that has this one came into view.
+    PictureWanted(Picture),
+    PictureReady(Picture),
+    /// Whether an artist is shown with a song's cover.
+    ShowCover(String, bool),
+    /// The music catalogue was asked about some songs.
+    LookedUp(Result<(), String>),
+    EveryHour,
     ThumbWanted(PathBuf, bool),
     ThumbReady(PathBuf, bool, Option<Handle>),
     CoverReady(PathBuf, Option<Cover>),
@@ -455,6 +497,8 @@ pub struct App {
     liked: HashSet<PathBuf>,
     plays: HashMap<PathBuf, u32>,
     pub hidden: Vec<(String, bool)>,
+    /// The music catalogue is being asked about songs.
+    pub looking_up: bool,
     pub languages: Vec<(&'static str, usize)>,
 
     pub page: Page,
@@ -496,12 +540,22 @@ pub struct App {
     pub lyrics_offset: f32,
     pub cover: Option<Cover>,
     thumbs: HashMap<(PathBuf, bool), Option<Handle>>,
+    /// Pictures asked for in the last hour.
+    asked: HashSet<Picture>,
     thumb_order: VecDeque<(PathBuf, bool)>,
 
     pub video_on: bool,
     pub video: VideoState,
     video_retry: bool,
 
+    /// The layout as it is drawn, on its way to what the settings say.
+    pub glide: Glide,
+    /// How wide the cards were when it set off.
+    pub card_size: f32,
+    /// What the side panel shows, or showed until it was closed.
+    pub last_panel: Panel,
+    /// Until the next change of a setting.
+    pub reverted: Option<Reverted>,
     pub fonts: Vec<String>,
     pub logo: Handle,
     pub iced_theme: Theme,
@@ -533,7 +587,7 @@ impl App {
         let mut audio = AudioPlayer::spawn();
         let audio_events = Arc::new(Mutex::new(Some(audio.take_events())));
         let clock = audio.clock.clone();
-        let live = crate::audio::spectrum::launch_live(audio.viz_buf.clone());
+        let live = audio.live.clone();
         let (mpris_cmd_tx, mpris_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (mpris_tx, mpris_rx) = tokio::sync::mpsc::unbounded_channel();
         mpris::launch(mpris_cmd_tx, mpris_rx);
@@ -565,6 +619,7 @@ impl App {
             liked,
             plays,
             hidden,
+            looking_up: false,
             languages: Vec::new(),
             page: Page::Home,
             section: Section::Look,
@@ -585,8 +640,8 @@ impl App {
             modifiers: Default::default(),
             now_open: false,
             panel: saved.show_lyrics.unwrap_or(true).then_some(Panel::Lyrics),
-            panel_width: saved.lyrics_width.unwrap_or(380.0).clamp(280.0, 720.0),
-            sidebar_width: saved.sidebar_width.unwrap_or(232.0).clamp(180.0, 400.0),
+            panel_width: saved.lyrics_width.unwrap_or(WIDTHS.1).clamp(280.0, 720.0),
+            sidebar_width: saved.sidebar_width.unwrap_or(WIDTHS.0).clamp(180.0, 400.0),
             dragging: None,
             window: saved.window.map_or(START, |(w, h)| Size::new(w as f32, h as f32)),
             fullscreen: false,
@@ -600,10 +655,15 @@ impl App {
             lyrics_offset: 0.0,
             cover: None,
             thumbs: HashMap::new(),
+            asked: HashSet::new(),
             thumb_order: VecDeque::new(),
             video_on: false,
             video: VideoState::Idle,
             video_retry: false,
+            glide: Glide::new(Arrangement::default()),
+            card_size: 0.0,
+            last_panel: Panel::Lyrics,
+            reverted: None,
             fonts: Vec::new(),
             logo: Handle::from_bytes(TUX_PNG),
             iced_theme: Theme::Dark,
@@ -620,6 +680,7 @@ impl App {
         app.tell(MprisUpdate::Shuffle(app.shuffle));
         app.tell(MprisUpdate::Loop(app.loop_status()));
         app.tell(MprisUpdate::Status(PlaybackStatus::Stopped));
+        app.glide = Glide::new(app.arrangement());
         let scan = app.scan();
         (app, scan)
     }
@@ -669,12 +730,31 @@ impl App {
         self.status.as_ref().filter(|(_, until)| Instant::now() < *until).map(|(s, _)| s.clone())
     }
 
+    /// Whether these settings are as they were when the player was new.
+    pub fn is_default(&self, parts: &[Part]) -> bool {
+        let mut cfg = self.cfg.clone();
+        parts.iter().for_each(|p| p.copy(&Config::default(), &mut cfg));
+        cfg == self.cfg
+            && (!parts.contains(&Part::Lists) || persist::get(|db| db.table_columns == persist::default_columns()))
+            && (!parts.contains(&Part::Window) || (self.sidebar_width, self.panel_width) == WIDTHS)
+    }
+
     pub fn can_go_back(&self) -> bool {
         !self.back.is_empty()
     }
 
     pub fn can_go_forward(&self) -> bool {
         !self.forward.is_empty()
+    }
+
+    /// The artist or album a page shows, unless it is hidden.
+    pub fn group_of(&self, page: &Page) -> Option<&Group> {
+        let (all, name) = match page {
+            Page::Artist(name) => (&self.artists, name),
+            Page::Album(name) => (&self.albums, name),
+            _ => return None,
+        };
+        all.iter().find(|g| same_name(&g.name, name))
     }
 
     /// The songs a page is made of, in its natural order.
@@ -686,8 +766,8 @@ impl App {
         let pick = |f: &dyn Fn(&SongRef) -> bool| self.library.iter().filter(|s| f(s)).cloned().collect::<Vec<_>>();
         match page {
             Page::Artist(a) => pick(&|s| same_name(artist_of(s), a)),
-            Page::Album(a) => pick(&|s| s.track.album == *a),
-            Page::Genre(g) => pick(&|s| s.track.genre == *g),
+            Page::Album(a) => pick(&|s| same_name(&s.album, a)),
+            Page::Genre(g) => pick(&|s| same_name(&s.genre, g)),
             Page::Liked => pick(&|s| self.is_liked(s.path())),
             Page::MostPlayed => {
                 let mut l = pick(&|s| self.play_count(s.path()) > 0);
@@ -712,11 +792,11 @@ impl App {
                     let title = has(&s.title) || has(&t.title);
                     let artist = has(&s.artist) || has(&t.artist);
                     match self.field {
-                        Field::All => title || artist || has(&t.album) || has(&t.genre),
+                        Field::All => title || artist || has(&s.album) || has(&s.genre),
                         Field::Title => title,
                         Field::Artist => artist,
-                        Field::Album => has(&t.album),
-                        Field::Genre => has(&t.genre),
+                        Field::Album => has(&s.album),
+                        Field::Genre => has(&s.genre),
                     }
                 })
             }
@@ -833,8 +913,8 @@ impl App {
                     TableColumn::TrackNumber => x.track_number.unwrap_or(u32::MAX).cmp(&y.track_number.unwrap_or(u32::MAX)),
                     TableColumn::Title => key(a).cmp(&key(b)),
                     TableColumn::Artist => a.artist.to_lowercase().cmp(&b.artist.to_lowercase()),
-                    TableColumn::Album => x.album.to_lowercase().cmp(&y.album.to_lowercase()),
-                    TableColumn::Genre => x.genre.to_lowercase().cmp(&y.genre.to_lowercase()),
+                    TableColumn::Album => a.album.to_lowercase().cmp(&b.album.to_lowercase()),
+                    TableColumn::Genre => a.genre.to_lowercase().cmp(&b.genre.to_lowercase()),
                     TableColumn::Year => x.year.cmp(&y.year),
                     TableColumn::DiscNumber => x.disc_number.unwrap_or(u32::MAX).cmp(&y.disc_number.unwrap_or(u32::MAX)),
                     TableColumn::Duration => x.duration.cmp(&y.duration),
@@ -845,7 +925,7 @@ impl App {
             });
         }
         if self.grouped {
-            list.sort_by(|a, b| a.track.album.cmp(&b.track.album));
+            list.sort_by_cached_key(|s| s.album.to_lowercase());
         }
         self.list = list;
     }
@@ -853,7 +933,7 @@ impl App {
     /// Artists, albums and genres, after the library changed.
     fn regroup(&mut self) {
         let hidden = |name: &str, artist: bool| self.hidden.iter().any(|(n, a)| *a == artist && n == name);
-        let group = |name_of: &dyn Fn(&SongRef) -> String| -> Vec<Group> {
+        let group = |name_of: &dyn Fn(&SongRef) -> String, picture_of: &dyn Fn(&SongRef) -> Option<Picture>| -> Vec<Group> {
             let mut order: Vec<String> = Vec::new();
             let mut found: HashMap<String, Group> = HashMap::new();
             for s in &self.library {
@@ -864,25 +944,36 @@ impl App {
                 // "MYTH & ROID" and "Myth & Roid" are one artist.
                 let g = found.entry(name.to_lowercase()).or_insert_with_key(|k| {
                     order.push(k.clone());
-                    Group { name, count: 0, cover: s.path().to_path_buf(), artist: s.artist.clone() }
+                    Group { name, count: 0, cover: s.path().to_path_buf(), picture: None, artist: s.artist.clone() }
                 });
                 g.count += 1;
-                if g.artist != s.artist {
+                if !same_name(&g.artist, &s.artist) {
                     g.artist = "Various artists".into();
+                }
+                if g.picture.is_none() {
+                    g.picture = picture_of(s);
                 }
             }
             order.sort();
-            order.into_iter().filter_map(|k| found.remove(&k)).collect()
+            let with_picture = |mut g: Group| {
+                if let Some(p) = g.picture.as_ref().filter(|p| p.is_here()) {
+                    g.cover = p.file();
+                }
+                g
+            };
+            order.into_iter().filter_map(|k| found.remove(&k)).map(with_picture).collect()
         };
-        let mut artists = group(&|s| artist_of(s).to_string());
-        let mut albums = group(&|s| s.track.album.clone());
-        let genres = group(&|s| s.track.genre.clone());
+        let has_own = |artist: &str| self.cfg.look_up && !artist.is_empty() && artist != crate::locale::get().unknown && !shows_cover(artist);
+        let mut artists = group(&|s| artist_of(s).to_string(), &|s| has_own(&s.artist).then(|| Picture::Artist(s.artist.to_lowercase())));
+        let mut albums = group(&|s| s.album.clone(), &|s| (!s.album_art.is_empty()).then(|| Picture::Album(s.album_art.clone())));
+        let genres = group(&|s| s.genre.clone(), &|_| None);
         artists.retain(|g| !hidden(&g.name, true));
         albums.retain(|g| !hidden(&g.name, false));
         (self.artists, self.albums, self.genres) = (artists, albums, genres);
     }
 
-    fn set_library(&mut self, tracks: Vec<Track>) {
+    fn set_library(&mut self, tracks: Vec<Track>) -> Task<Message> {
+        let shown = self.list.first().map(|s| s.path().to_path_buf());
         self.library = tracks.into_iter().map(|t| Arc::new(Song::new(t, self.cfg.clean_titles))).collect();
         self.scanned = true;
         // The queue and the playing song keep their place, with new names.
@@ -897,6 +988,49 @@ impl App {
         self.current.iter_mut().for_each(renew);
         self.regroup();
         self.refresh();
+        // An open album that has another name now stays open.
+        let shown = shown.and_then(|p| self.song(&p).cloned());
+        match (&mut self.page, shown) {
+            (Page::Album(name), Some(s)) if self.list.is_empty() && !s.album.is_empty() => name.clone_from(&s.album),
+            (Page::Genre(name), Some(s)) if self.list.is_empty() && !s.genre.is_empty() => name.clone_from(&s.genre),
+            _ => return self.leave_empty_groups(),
+        }
+        self.refresh();
+        self.leave_empty_groups()
+    }
+
+    /// The library again, after something changed about the names shown.
+    fn rename_songs(&mut self) -> Task<Message> {
+        self.set_library(self.library.iter().map(|s| s.track.clone()).collect())
+    }
+
+    /// Leaves the page of an album or genre that has no songs any more.
+    fn leave_empty_groups(&mut self) -> Task<Message> {
+        let is_there = |p: &Page| match p.album_or_genre() {
+            Some((Kind::Album, name)) => self.library.iter().any(|s| same_name(&s.album, name)),
+            Some((Kind::Genre, name)) => self.library.iter().any(|s| same_name(&s.genre, name)),
+            None => true,
+        };
+        self.back.retain(is_there);
+        self.forward.retain(is_there);
+        self.menu.take_if(|(m, _)| matches!(m, Menu::Group(p) if !is_there(p)));
+        self.dialog.take_if(|d| matches!(d, Dialog::DeleteGroup(p) if !is_there(p)));
+        if is_there(&self.page) {
+            return Task::none();
+        }
+        self.page = self.back.pop().unwrap_or(Page::Home);
+        self.arrived()
+    }
+
+    /// Has the music catalogue asked about songs with no known album or
+    /// genre, a few at a time so that they show up soon.
+    fn look_up_albums(&mut self) -> Task<Message> {
+        let some: Vec<_> = self.library.iter().filter_map(|s| s.ask.clone()).take(8).collect();
+        if self.looking_up || some.is_empty() {
+            return Task::none();
+        }
+        self.looking_up = true;
+        Task::perform(catalog::look_up(some), Message::LookedUp)
     }
 
     /// Looks through the library for its languages, and fetches a font for
@@ -975,7 +1109,7 @@ impl App {
             self.tell(MprisUpdate::Metadata {
                 title: s.title.clone(),
                 artist: s.artist.clone(),
-                album: s.track.album.clone(),
+                album: s.album.clone(),
                 duration_us: s.track.duration.as_micros() as i64,
                 art_url,
             });
@@ -1071,7 +1205,7 @@ impl App {
     /// Brings the picture in line with what is asked for: on, off, which
     /// quality. Decodes only while it can be seen.
     fn sync_video(&mut self) -> Task<Message> {
-        if !(self.video_on && self.now_open) {
+        if !(self.video_on && self.sees_now_playing()) {
             self.screen.play(None);
             return Task::none();
         }
@@ -1125,14 +1259,14 @@ impl App {
     }
 
     fn arrived(&mut self) -> Task<Message> {
+        self.reverted = None;
         self.selected.clear();
         self.sort = persist::get(|db| db.sorts.get(&self.page.key()).copied());
-        self.scroll = 0.0;
         if self.page != Page::Search {
             self.query.clear();
         }
         self.refresh();
-        let top = iced::widget::operation::scroll_to(LIST_ID, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 });
+        let top = self.to_the_top();
         if let Page::Settings(section) = self.page {
             self.section = section;
             if self.fonts.is_empty() {
@@ -1140,6 +1274,11 @@ impl App {
             }
         }
         top
+    }
+
+    fn to_the_top(&mut self) -> Task<Message> {
+        self.scroll = 0.0;
+        iced::widget::operation::scroll_to(LIST_ID, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 })
     }
 
     fn click(&mut self, path: PathBuf) -> Task<Message> {
@@ -1378,7 +1517,6 @@ impl App {
             }
             Message::Search(q) => {
                 self.query = q;
-                self.scroll = 0.0;
                 if self.query.trim().is_empty() {
                     if self.page == Page::Search {
                         return self.update(Message::Back);
@@ -1392,13 +1530,16 @@ impl App {
                     self.sort = None;
                 }
                 self.refresh();
-                return self.sync_video();
+                return Task::batch([self.to_the_top(), self.sync_video()]);
             }
             Message::SearchIn(f) => {
                 self.field = f;
                 self.refresh();
             }
-            Message::FocusSearch => return Task::batch([iced::widget::operation::focus(SEARCH_ID), iced::widget::operation::select_all(SEARCH_ID)]),
+            Message::FocusSearch => {
+                let back = if self.now_open { self.update(Message::ToggleNowPlaying) } else { Task::none() };
+                return Task::batch([back, iced::widget::operation::focus(SEARCH_ID), iced::widget::operation::select_all(SEARCH_ID)]);
+            }
             Message::Resized(size) => {
                 self.window = size;
                 self.save_state();
@@ -1467,8 +1608,8 @@ impl App {
 
             // ── Library ──
             Message::Scanned(tracks) => {
-                self.set_library(tracks);
-                return self.survey();
+                let page = self.set_library(tracks);
+                return Task::batch([page, self.survey(), self.look_up_albums()]);
             }
             Message::Rescan => {
                 self.say("Looking for new songs…");
@@ -1578,8 +1719,52 @@ impl App {
                 let Some(Dialog::Delete(paths)) = self.dialog.take() else { return Task::none() };
                 return self.delete(paths);
             }
-            Message::PurgeDeleted => {
+            Message::DeleteGroup(songs_too) => {
+                let Some(Dialog::DeleteGroup(page)) = self.dialog.take() else { return Task::none() };
+                if songs_too {
+                    let paths = self.songs_of(&page).iter().map(|s| s.path().to_path_buf()).collect();
+                    return self.delete(paths);
+                }
+                let Some((kind, name)) = page.album_or_genre() else { return Task::none() };
+                catalog::delete(kind, name);
+                self.say(format!("Deleted “{name}”. Its songs are still in your library."));
+                return self.rename_songs();
+            }
+            Message::BringBackDeleted => {
+                catalog::bring_back_deleted();
+                return self.rename_songs();
+            }
+            Message::LookedUp(result) => {
+                self.looking_up = false;
+                let page = self.rename_songs();
+                // Without a connection, an hour later or after the next scan.
+                let more = if result.is_ok() { self.look_up_albums() } else { Task::none() };
+                return Task::batch([page, more]);
+            }
+            Message::EveryHour => {
                 crate::deleted::purge_expired();
+                self.asked.clear();
+                return self.look_up_albums();
+            }
+            Message::PictureWanted(picture) => {
+                if !picture.is_due() || !self.asked.insert(picture.clone()) {
+                    return Task::none();
+                }
+                return Task::perform(picture.clone().fetch(), move |_| Message::PictureReady(picture.clone()));
+            }
+            Message::PictureReady(picture) => {
+                for large in [false, true] {
+                    self.thumbs.remove(&(picture.file(), large));
+                }
+                self.regroup();
+            }
+            Message::ShowCover(artist, on) => {
+                self.menu = None;
+                persist::write(|db| {
+                    let artist = artist.to_lowercase();
+                    if on { db.covers_for_artists.insert(artist) } else { db.covers_for_artists.remove(&artist) }
+                });
+                self.regroup();
             }
             Message::ThumbWanted(path, large) => {
                 let key = (path.clone(), large);
@@ -1820,8 +2005,8 @@ impl App {
                 let of = |s: &SongRef, tag: Tag| match tag {
                     Tag::Title => s.track.title.clone(),
                     Tag::Artist => s.track.artist.clone(),
-                    Tag::Album => s.track.album.clone(),
-                    Tag::Genre => s.track.genre.clone(),
+                    Tag::Album => s.album.clone(),
+                    Tag::Genre => s.genre.clone(),
                     Tag::Year => number(s.track.year),
                     Tag::Track => number(s.track.track_number),
                     Tag::Disc => number(s.track.disc_number),
@@ -1987,7 +2172,7 @@ impl App {
             Message::PickedBackground(Some(p)) => return self.set(Set::BackgroundImage(p.to_string_lossy().into())),
             Message::PickedFolder(None) | Message::PickedBackground(None) => {}
             Message::Fonts(f) => self.fonts = f,
-            Message::Loaded => {}
+            Message::Loaded | Message::Frame(_) => {}
 
             // ── The desktop ──
             Message::Audio(event) => match event {
@@ -2037,7 +2222,7 @@ impl App {
     pub fn sidebar_space(&self) -> f32 {
         match self.sidebar() {
             "hidden" => 0.0,
-            "icons" => 68.0 + theme::GAP,
+            "icons" => ICONS_WIDTH + theme::GAP,
             _ => self.sidebar_width + theme::GAP,
         }
     }
@@ -2050,14 +2235,61 @@ impl App {
     /// Width of the side panel beside the page, as wide as was asked for if
     /// that leaves enough of the page. Without room for both it covers it.
     pub fn panel_beside(&self) -> Option<f32> {
-        let room = self.window.width - self.sidebar_space() - 3.0 * theme::GAP - 380.0;
-        (room >= 280.0).then(|| self.panel_width.min(room))
+        self.panel_beside_in(self.sidebar_space(), self.glide.now.panel_width)
     }
 
-    /// Width of the page, for deciding how much goes on a row.
+    fn panel_beside_in(&self, sidebar_space: f32, width: f32) -> Option<f32> {
+        let room = self.window.width - sidebar_space - 3.0 * theme::GAP - 380.0;
+        (room >= 280.0).then(|| width.min(room))
+    }
+
+    /// Width of the page, for deciding how much goes on a row: as it will be
+    /// once the layout has stopped gliding.
     pub fn page_width(&self) -> f32 {
-        let panel = self.side_panel().and_then(|_| self.panel_beside()).map_or(0.0, |w| w + theme::GAP);
-        self.window.width - self.sidebar_space() - panel - 2.0 * theme::GAP
+        self.page_width_in(&self.glide.to)
+    }
+
+    pub fn page_width_in(&self, at: &Arrangement) -> f32 {
+        let sidebar = at.sidebar * (at.sidebar_width + theme::GAP);
+        let panel = at.panel * self.panel_beside_in(sidebar, at.panel_width).map_or(0.0, |w| w + theme::GAP);
+        self.window.width - sidebar - panel - 2.0 * theme::GAP
+    }
+
+    /// How the window's parts should lie.
+    fn arrangement(&self) -> Arrangement {
+        let when = |yes: bool| if yes { 1.0 } else { 0.0 };
+        Arrangement {
+            sidebar: when(self.sidebar() != "hidden"),
+            sidebar_width: if self.sidebar() == "icons" { ICONS_WIDTH } else { self.sidebar_width },
+            panel: when(self.side_panel().is_some()),
+            panel_width: self.panel_width,
+            panel_left: when(self.cfg.panel_side == "left"),
+            bar_top: when(self.cfg.player_position == "top" && !self.now_open),
+            edge: when(self.cfg.progress_style == "edge"),
+            now_playing: when(self.now_open),
+            now_panel: when(self.side_panel().is_some()),
+        }
+    }
+
+    /// Handles a message, then lets the layout glide on.
+    fn step(&mut self, message: Message) -> Task<Message> {
+        let time = if let Message::Frame(at) = message { at } else { Instant::now() };
+        let card_size = crate::ui::views::home::card_size(self);
+        let was_seen = self.sees_now_playing();
+        let task = self.update(message);
+        self.last_panel = self.side_panel().unwrap_or(self.last_panel);
+        if self.glide.follow(self.arrangement(), self.dragging.is_some(), time) {
+            self.card_size = card_size;
+        }
+        if was_seen && !self.sees_now_playing() {
+            return Task::batch([task, self.sync_video()]);
+        }
+        task
+    }
+
+    /// Whether the Now Playing page is there, or still on its way out.
+    fn sees_now_playing(&self) -> bool {
+        self.now_open || self.glide.now.now_playing > 0.0
     }
 
     fn set_fullscreen(&mut self, on: bool) -> Task<Message> {
@@ -2095,6 +2327,7 @@ impl App {
             (Some(Dialog::Tags(_)), Key::Named(Named::Enter)) => return self.update(Message::TagSave),
             (Some(Dialog::Playlist(_)), Key::Named(Named::Enter)) => return self.update(Message::PlaylistSubmit),
             (Some(Dialog::Delete(_)), Key::Named(Named::Enter)) => return self.update(Message::Delete),
+            (Some(Dialog::DeleteGroup(_)), Key::Named(Named::Enter)) => return self.update(Message::DeleteGroup(false)),
             (Some(_), _) => return Task::none(),
             _ => {}
         }
@@ -2162,9 +2395,21 @@ impl App {
     }
 
     fn set(&mut self, s: Set) -> Task<Message> {
+        let before = self.cfg.clone();
+        let undo = self.reverted.take();
         let c = &mut self.cfg;
         let mut after = Task::none();
         match s {
+            Set::Revert(parts) => {
+                let columns = persist::get(|db| db.table_columns.clone());
+                self.reverted = Some(Reverted { parts, cfg: before.clone(), columns, widths: (self.sidebar_width, self.panel_width) });
+                self.take_over(parts, &Config::default(), persist::default_columns(), WIDTHS);
+            }
+            Set::UndoRevert => {
+                if let Some(r) = undo {
+                    self.take_over(r.parts, &r.cfg, r.columns, r.widths);
+                }
+            }
             Set::FollowSystem(on) => c.theme_mode = if on { "auto" } else { "manual" }.into(),
             Set::Preset(p) => (c.theme_mode, c.theme_preset) = ("manual".into(), p),
             Set::Accent(a) => c.accent = a,
@@ -2187,11 +2432,7 @@ impl App {
             Set::VisualizerInBar(on) => c.visualizer_in_bar = on,
             Set::Mirrored(on) => c.spectrum_style = if on { "mirrored" } else { "bottom" }.into(),
             Set::CoverSize(v) => c.cover_size = v,
-            Set::CleanTitles(on) => {
-                c.clean_titles = on;
-                let tracks = self.library.iter().map(|s| s.track.clone()).collect();
-                self.set_library(tracks);
-            }
+            Set::CleanTitles(on) => c.clean_titles = on,
             Set::HomeSection(name, on) => {
                 c.home_sections.retain(|s| *s != name);
                 if on {
@@ -2204,14 +2445,12 @@ impl App {
                 }
             }
             Set::Notifications(on) => c.notifications = on,
+            Set::LookUp(on) => c.look_up = on,
             Set::LyricsOnline(on) => c.lyrics_online = on,
             Set::LyricsSize(v) => c.lyrics_size = v,
             Set::LyricsCentered(on) => c.lyrics_align = if on { "center" } else { "left" }.into(),
             Set::Extra(want, on) => want.set(c, on),
-            Set::TranslateTo(l) => {
-                c.translate_to = l;
-                self.book.forget_translations();
-            }
+            Set::TranslateTo(l) => c.translate_to = l,
             Set::VideoQuality(q) => {
                 c.video_quality = q;
                 self.menu = None;
@@ -2227,9 +2466,30 @@ impl App {
             Set::SeekStep(n) => c.seek_step = n,
             Set::BotDir(d) => c.bot_data_dir = d,
         }
+        if self.cfg.translate_to != before.translate_to {
+            self.book.forget_translations();
+        }
         config::set(self.cfg.clone());
         self.apply_look();
+        if (self.cfg.clean_titles, self.cfg.look_up) != (before.clean_titles, before.look_up) {
+            after = Task::batch([after, self.rename_songs(), self.look_up_albums()]);
+        }
         Task::batch([after, self.find_lyrics(), self.sync_video()])
+    }
+
+    /// These parts of the settings from elsewhere: the defaults, or how they were.
+    fn take_over(&mut self, parts: &[Part], from: &Config, columns: Vec<TableColumn>, widths: (f32, f32)) {
+        for part in parts {
+            part.copy(from, &mut self.cfg);
+            match part {
+                Part::Lists => persist::write(|db| db.table_columns.clone_from(&columns)),
+                Part::Window => {
+                    (self.sidebar_width, self.panel_width) = widths;
+                    self.save_state();
+                }
+                _ => {}
+            }
+        }
     }
 
     fn delete(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
@@ -2254,6 +2514,7 @@ impl App {
         self.pos = self.pos.saturating_sub(before);
         self.regroup();
         self.refresh();
+        let page = self.leave_empty_groups();
         self.say(match (gone.len(), failed.first()) {
             (n, None) => format!("{} (kept for 3 days)", count(n, "song deleted", "songs deleted")),
             (0, Some(e)) => format!("Couldn't delete: {e}"),
@@ -2261,27 +2522,27 @@ impl App {
         });
         if playing {
             if self.pos < self.queue.len() && self.is_playing() {
-                return self.start(self.pos);
+                return Task::batch([page, self.start(self.pos)]);
             }
             self.stop();
             self.current = None;
             self.cover = None;
             self.now_open = false;
-            return self.sync_video();
+            return Task::batch([page, self.sync_video()]);
         }
-        Task::none()
+        page
     }
 
     fn save_tags(&mut self, d: TagEditor) -> Task<Message> {
         let mut songs = self.songs(&d.songs);
         if d.whole_album {
-            let albums: Vec<String> = songs.iter().map(|s| s.track.album.clone()).filter(|a| !a.is_empty()).collect();
-            songs = self.library.iter().filter(|s| albums.contains(&s.track.album) || d.songs.iter().any(|p| p == s.path())).cloned().collect();
+            let albums: Vec<String> = songs.iter().map(|s| s.album.clone()).filter(|a| !a.is_empty()).collect();
+            songs = self.library.iter().filter(|s| albums.iter().any(|a| same_name(a, &s.album)) || d.songs.iter().any(|p| p == s.path())).cloned().collect();
         }
         let text = |tag: Tag, old: &str| if d.changed.contains(&tag) { d.values[&tag].clone() } else { old.to_string() };
         let number = |tag: Tag, old: Option<u32>| if d.changed.contains(&tag) { d.values[&tag].trim().parse().ok() } else { old };
         let cover = d.changed.contains(&Tag::Cover).then(|| config::expand_tilde(d.values[&Tag::Cover].trim()).to_string_lossy().to_string());
-        let mut errors = Vec::new();
+        let (mut done, mut errors) = (Vec::new(), Vec::new());
         let mut tracks: Vec<Track> = self.library.iter().map(|s| s.track.clone()).collect();
         for s in &songs {
             let Some(t) = tracks.iter_mut().find(|t| t.path == s.track.path) else { continue };
@@ -2296,7 +2557,10 @@ impl App {
                 ..t.clone()
             };
             match crate::library::write_tags(&new.path, &new.title, &new.artist, &new.album, &new.genre, new.track_number, new.disc_number, cover.as_deref(), new.year) {
-                Ok(()) => *t = new,
+                Ok(()) => {
+                    done.push(new.path.clone());
+                    *t = new;
+                }
                 Err(e) => errors.push(format!("{}: {e}", s.title)),
             }
             if cover.is_some() {
@@ -2305,15 +2569,21 @@ impl App {
                 }
             }
         }
-        self.set_library(tracks);
+        for (tag, kind) in [(Tag::Album, Kind::Album), (Tag::Genre, Kind::Genre)] {
+            if d.changed.contains(&tag) {
+                catalog::typed(kind, &d.values[&tag], done.iter().cloned());
+            }
+        }
+        let page = self.set_library(tracks);
         self.say(match errors.first() {
             None => count(songs.len(), "song updated", "songs updated"),
             Some(e) => format!("{} couldn't be changed ({e})", count(errors.len(), "song", "songs")),
         });
-        match songs.iter().find(|s| self.is_current(s.path())) {
+        let cover = match songs.iter().find(|s| self.is_current(s.path())) {
             Some(playing) => find_cover(playing.path().to_path_buf()),
             None => Task::none(),
-        }
+        };
+        Task::batch([page, cover, self.look_up_albums()])
     }
 
     fn youtube(&mut self, message: Message) -> Task<Message> {
@@ -2441,7 +2711,7 @@ impl App {
             channel("mpris", &self.mpris_cmds, |c| Some(Message::Mpris(c))),
             channel("tray", &self.tray_cmds, |c| Some(Message::Tray(c))),
             window::resize_events().map(|(_, size)| Message::Resized(size)),
-            iced::time::every(Duration::from_secs(3600)).map(|_| Message::PurgeDeleted),
+            iced::time::every(Duration::from_secs(3600)).map(|_| Message::EveryHour),
             listen_with(|event, status, _| match (event, status) {
                 (Event::Mouse(Mouse::CursorMoved { position }), _) => {
                     *POINTER.lock().unwrap() = position;
@@ -2462,6 +2732,9 @@ impl App {
         if self.status.is_some() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::ClearStatus));
         }
+        if self.glide.is_moving() {
+            subs.push(window::frames().map(Message::Frame));
+        }
         if self.dragging.is_some() {
             subs.push(listen_with(|event, _, _| match event {
                 Event::Mouse(Mouse::CursorMoved { position }) => Some(Message::DragTo(position.x)),
@@ -2477,13 +2750,16 @@ impl App {
 
 /// The size a new window has.
 const START: Size = Size::new(1180.0, 760.0);
+/// The sidebar and the side panel, until they are dragged wider or narrower.
+const WIDTHS: (f32, f32) = (232.0, 380.0);
+
+/// Whether the listener wants an artist shown with a song's cover.
+pub fn shows_cover(artist: &str) -> bool {
+    persist::get(|db| db.covers_for_artists.contains(&artist.to_lowercase()))
+}
 
 pub fn artist_of(s: &Song) -> &str {
     if s.artist.trim().is_empty() { "Unknown artist" } else { &s.artist }
-}
-
-fn same_name(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
 }
 
 /// "1 song", "3 songs".
@@ -2596,8 +2872,12 @@ fn make_thumb(path: &Path, large: bool) -> Option<Handle> {
         let px = px.to_rgba8();
         return Some(Handle::from_rgba(px.width(), px.height(), px.into_raw()));
     }
-    let img = image::load_from_memory(&load_cover(path)?).ok()?;
-    let px = crate::cover::square_cover(&img, size);
+    let px = if path.starts_with(pictures::dir()) {
+        // Square already, and what is plain at a logo's edges belongs there.
+        image::load_from_memory(&std::fs::read(path).ok()?).ok()?.resize_to_fill(size, size, image::imageops::FilterType::Triangle).to_rgba8()
+    } else {
+        crate::cover::square_cover(&image::load_from_memory(&load_cover(path)?).ok()?, size)
+    };
     let _ = std::fs::create_dir_all(file.parent()?);
     let _ = image::DynamicImage::ImageRgba8(px.clone()).to_rgb8().save(&file);
     Some(Handle::from_rgba(size, size, px.into_raw()))
@@ -2611,7 +2891,7 @@ fn wide_image(bytes: &[u8], w: u32, h: u32) -> Option<Handle> {
 
 /// Percent-encodes `text` for a URL query (`&`, `#`, `/`, … in names
 /// would otherwise cut the query short). Spaces become `+`.
-fn url_encode(text: &str) -> String {
+pub fn url_encode(text: &str) -> String {
     let mut out = String::new();
     for b in text.bytes() {
         match b {
@@ -2696,7 +2976,7 @@ fn spawn_detached(cmd: &mut std::process::Command) -> bool {
 
 pub fn run() -> iced::Result {
     let saved = crate::state::load().window.map_or(START, |(w, h)| Size::new(w as f32, h as f32));
-    let mut app = iced::application(App::new, App::update, crate::ui::views::root)
+    let mut app = iced::application(App::new, App::step, crate::ui::views::root)
         .title(|app: &App| match &app.current {
             Some(s) => format!("{} — {} · {APP_NAME}", s.title, s.artist),
             None => APP_NAME.to_string(),

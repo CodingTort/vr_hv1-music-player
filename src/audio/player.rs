@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -17,6 +17,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time as SymphoniaTime;
 use tokio::sync::mpsc;
 
+use super::spectrum::Live;
 use crate::clock::Clock;
 
 const OUTPUT_RATE: u32 = 48000;
@@ -54,7 +55,8 @@ pub enum AudioEvent {
 
 pub struct AudioPlayer {
     pub cmd_tx: mpsc::UnboundedSender<AudioCommand>,
-    pub viz_buf: Arc<Mutex<VecDeque<f32>>>,
+    /// The visualiser's bars.
+    pub live: Arc<Live>,
     /// The position being heard, for anything that follows the song.
     pub clock: Arc<Clock>,
     event_rx: Option<mpsc::UnboundedReceiver<AudioEvent>>,
@@ -64,16 +66,18 @@ impl AudioPlayer {
     pub fn spawn() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let viz_buf: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
-
         let clock = Arc::new(Clock::default());
+        clock.set_delay(QUEUED);
+        let live = Arc::new(Live::new(clock.clone()));
 
-        let (viz, time) = (viz_buf.clone(), clock.clone());
+        let (viz, time) = (live.clone(), clock.clone());
         std::thread::spawn(move || audio_thread(cmd_rx, event_tx, viz, time));
+        let time = clock.clone();
+        std::thread::spawn(move || watch_delay(&time));
 
         AudioPlayer {
             cmd_tx,
-            viz_buf,
+            live,
             clock,
             event_rx: Some(event_rx),
         }
@@ -107,7 +111,7 @@ impl AudioPlayer {
 fn audio_thread(
     mut cmd_rx: mpsc::UnboundedReceiver<AudioCommand>,
     event_tx: mpsc::UnboundedSender<AudioEvent>,
-    viz_buf: Arc<Mutex<VecDeque<f32>>>,
+    live: Arc<Live>,
     clock: Arc<Clock>,
 ) {
     let host = cpal::default_host();
@@ -137,7 +141,7 @@ fn audio_thread(
     // Compartilhados entre fill_output e o loop de comandos
     let paused: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
     let shared_vol: Arc<AtomicU32> = Arc::new(AtomicU32::new(0.8f32.to_bits()));
-    let mut output = Output { pcm: pcm.clone(), paused: paused.clone(), volume: shared_vol.clone(), gain: None, viz: viz_buf.clone() };
+    let mut output = Output { pcm: pcm.clone(), paused: paused.clone(), volume: shared_vol.clone(), gain: None, live };
 
     let err_fn = |e| eprintln!("Erro stream: {e}");
 
@@ -275,22 +279,22 @@ fn audio_thread(
     });
 }
 
-/// What the sound device pulls from. Volume and the visualiser are applied
-/// here, on the samples being heard, not a second earlier when they are
-/// decoded: the slider answers at once and the bars move with the beat.
+/// What the sound device pulls from. Volume is applied here, not a second
+/// earlier when the samples are decoded: the slider answers at once.
 struct Output {
     pcm: Arc<Mutex<VecDeque<f32>>>,
     paused: Arc<AtomicBool>,
     volume: Arc<AtomicU32>,
     /// Glides to `volume`, so changing it doesn't click.
     gain: Option<f32>,
-    viz: Arc<Mutex<VecDeque<f32>>>,
+    live: Arc<Live>,
 }
 
 impl Output {
     fn fill(&mut self, output: &mut [f32]) {
         if self.paused.load(Ordering::SeqCst) {
             output.fill(0.0);
+            self.live.hand_over(Instant::now(), output.chunks(OUTPUT_CHANNELS as usize).map(|_| 0.0));
             return;
         }
         let n = {
@@ -302,12 +306,7 @@ impl Output {
             n
         };
         output[n..].fill(0.0);
-        // Never wait for the visualiser here: a skipped block isn't visible.
-        if let Ok(mut viz) = self.viz.try_lock() {
-            viz.extend(output[..n].chunks(2).map(|c| (c[0] + c.get(1).copied().unwrap_or(c[0])) * 0.5));
-            let extra = viz.len().saturating_sub(VIZ_BUF_CAP);
-            viz.drain(..extra);
-        }
+        self.live.hand_over(Instant::now(), output.chunks(OUTPUT_CHANNELS as usize).map(|c| c.iter().sum::<f32>() / c.len() as f32));
         let target = f32::from_bits(self.volume.load(Ordering::Relaxed));
         let mut gain = self.gain.unwrap_or(target);
         for frame in output.chunks_mut(OUTPUT_CHANNELS as usize) {
@@ -320,9 +319,41 @@ impl Output {
     }
 }
 
-// ── Decode ───────────────────────────────────────────────────────────────────
+// ── From here to the ear ─────────────────────────────────────────────────────
 
-const VIZ_BUF_CAP: usize = 8192;
+/// cpal keeps this much sound waiting in the device's buffer.
+const QUEUED: Duration = Duration::from_millis(100);
+
+/// Keeps the clock's delay right, also when another output takes over.
+fn watch_delay(clock: &Clock) {
+    loop {
+        clock.set_delay(QUEUED + output_delay().unwrap_or_default());
+        std::thread::sleep(Duration::from_secs(5));
+        while !clock.is_playing() {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+/// What the sound output itself takes, as PipeWire knows it: some 20 ms for a
+/// cable, 200 ms for Bluetooth.
+fn output_delay() -> Option<Duration> {
+    let run = |program: &str, arg: &str| std::process::Command::new(program).arg(arg).stderr(std::process::Stdio::null()).output().ok().map(|o| o.stdout);
+    let sink = String::from_utf8(run("pactl", "get-default-sink")?).ok()?;
+    parse_delay(&run("pw-dump", sink.trim())?)
+}
+
+fn parse_delay(dump: &[u8]) -> Option<Duration> {
+    let nodes: Vec<serde_json::Value> = serde_json::from_slice(dump).ok()?;
+    let latency = nodes.iter().find_map(|n| n["info"]["params"]["Latency"].as_array()?.iter().find(|l| l["direction"] == "Input"))?;
+    let part = |name: &str| latency[name].as_f64().unwrap_or(0.0);
+    // Counted in PipeWire's cycles (normally 1024 samples), samples and time.
+    let secs = (part("minQuantum") * 1024.0 + part("minRate")) / OUTPUT_RATE as f64 + part("minNs") / 1e9;
+    // (No output is a second behind; more would be nonsense.)
+    Some(Duration::from_secs_f64(secs.clamp(0.0, 0.8)))
+}
+
+// ── Decode ───────────────────────────────────────────────────────────────────
 
 /// Retorna Ok(true) se a faixa terminou normalmente, Ok(false) se foi cancelada.
 fn decode_file(
@@ -377,19 +408,19 @@ fn decode_file(
         _ => Duration::ZERO,
     };
 
-    // Reports what is audible, not what has been decoded: up to a second of
-    // audio waits in `pcm` (`pending` frames). At most every 100 ms: fine-
-    // grained enough for synced lyrics to switch lines on time, without one
-    // event per packet (~38/s for MP3).
+    // Reports what the device has been given, not what has been decoded: up to
+    // a second of audio waits in `pcm` (`pending` frames). The event carries
+    // the position being heard, at most every 100 ms: fine-grained enough for
+    // synced lyrics to switch lines on time, without one event per packet
+    // (~38/s for MP3).
     let epoch = clock.epoch();
     let mut next_emit = Duration::ZERO;
     let mut report = |decoded: u64, pending: u64| {
-        let heard = decoded.saturating_sub(pending);
-        let position = Duration::from_secs_f64(heard as f64 / OUTPUT_RATE as f64);
-        clock.report(epoch, position, duration);
-        if position >= next_emit {
-            let _ = event_tx.send(AudioEvent::Progress { position, duration });
-            next_emit = position + Duration::from_millis(100);
+        let handed = Duration::from_secs_f64(decoded.saturating_sub(pending) as f64 / OUTPUT_RATE as f64);
+        clock.report(epoch, handed, duration);
+        if handed >= next_emit {
+            let _ = event_tx.send(AudioEvent::Progress { position: clock.position(), duration });
+            next_emit = handed + Duration::from_millis(100);
         }
     };
 
@@ -519,4 +550,22 @@ fn resample_stereo(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_delay;
+    use std::time::Duration;
+
+    #[test]
+    fn reads_how_long_an_output_takes() {
+        let node = |latency: &str| format!(r#"[{{"id": 5, "info": {{"params": {{"Latency": [{{"direction": "Output", "minNs": 9}}, {latency}]}}}}}}]"#);
+        let usb = node(r#"{"direction": "Input", "minQuantum": 1.0, "minRate": 512, "minNs": 0}"#);
+        assert_eq!(parse_delay(usb.as_bytes()), Some(Duration::from_millis(32)));
+        let bluetooth = node(r#"{"direction": "Input", "minQuantum": 0.0, "minRate": 0, "minNs": 200000000}"#);
+        assert_eq!(parse_delay(bluetooth.as_bytes()), Some(Duration::from_millis(200)));
+        // No such device, or no PipeWire.
+        assert_eq!(parse_delay(b"[]"), None);
+        assert_eq!(parse_delay(b""), None);
+    }
 }

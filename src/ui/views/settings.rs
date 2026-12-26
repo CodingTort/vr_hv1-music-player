@@ -8,22 +8,25 @@ use super::songs::thin;
 use super::{chip, heading, home, icon_button, labelled, one_line, quiet, text, El};
 use crate::app::{count, App, Message, Page, Section, Set, LIST_ID};
 use crate::config::HOME_SECTIONS;
+use crate::defaults::Part;
 use crate::lang::{self, Reader};
 use crate::lyrics::Want;
 use crate::persist::{self, TableColumn};
 use crate::ui::{icons, theme};
 
-const SECTIONS: [(Section, &str); 6] = [
-    (Section::Look, "Appearance"),
-    (Section::Layout, "Layout"),
-    (Section::Lyrics, "Lyrics & languages"),
-    (Section::Video, "Video"),
-    (Section::Library, "Library & playback"),
-    (Section::Bot, "Discord bot & about"),
+/// With what "Revert this page" reverts, where there is more than one card.
+const SECTIONS: [(Section, &str, &[Part]); 6] = [
+    (Section::Look, "Appearance", &[Part::Theme, Part::Background, Part::Shape]),
+    (Section::Layout, "Layout", &[Part::Window, Part::Player, Part::Lists, Part::Home]),
+    (Section::Lyrics, "Lyrics & languages", &[Part::Lyrics, Part::LyricsExtras]),
+    (Section::Video, "Video", &[]),
+    (Section::Library, "Library & playback", &[Part::Library, Part::Downloads, Part::Playback]),
+    (Section::Bot, "Discord bot & about", &[]),
 ];
 
 pub fn view(app: &App, section: Section) -> El<'_> {
-    let tabs = row(SECTIONS.map(|(s, label)| chip(label, s == section, Message::Go(Page::Settings(s))))).spacing(8).wrap();
+    let tabs = row(SECTIONS.map(|(s, label, _)| chip(label, s == section, Message::Go(Page::Settings(s))))).spacing(8).wrap();
+    let all = SECTIONS.iter().find(|(s, ..)| *s == section).map_or(&[][..], |(_, _, parts)| parts);
     let groups = match section {
         Section::Look => look(app),
         Section::Layout => layout(app),
@@ -34,7 +37,9 @@ pub fn view(app: &App, section: Section) -> El<'_> {
     };
     let body = container(groups.spacing(16)).max_width(860).padding(iced::Padding::from([4, 24]).bottom(32));
     column![
-        container(heading("Settings", 28.0)).padding(iced::Padding::from([0, 24]).top(22).bottom(14)),
+        container(row![heading("Settings", 28.0).width(Fill), revert(app, all, "Revert this page to default")].align_y(iced::Alignment::End))
+            .max_width(860)
+            .padding(iced::Padding::from([0, 24]).top(22).bottom(14)),
         container(tabs).padding(iced::Padding::from([0, 24]).bottom(14)),
         scrollable(container(body).width(Fill)).id(LIST_ID).height(Fill).direction(thin()).style(theme::scrollbar),
     ]
@@ -43,8 +48,20 @@ pub fn view(app: &App, section: Section) -> El<'_> {
 
 type Groups<'a> = iced::widget::Column<'a, Message>;
 
+/// Puts these parts back to their defaults: greyed out when they are there
+/// already, with "Undo" beside it once used.
+fn revert<'a>(app: &App, parts: &'static [Part], label: &'a str) -> El<'a> {
+    if parts.is_empty() {
+        return space().into();
+    }
+    let small = |label: El<'a>, set: Option<Set>| button(label).padding([3, 10]).style(theme::quiet).on_press_maybe(set.map(Message::Set));
+    let undo = app.reverted.as_ref().is_some_and(|r| r.parts == parts);
+    let label = row![icons::icon(icons::HISTORY, 15.0), text(label).size(12.5)].spacing(5).align_y(Center);
+    row![undo.then(|| small(text("Undo").size(12.5).into(), Some(Set::UndoRevert))), small(label.into(), (!app.is_default(parts)).then_some(Set::Revert(parts)))].spacing(4).into()
+}
+
 /// A titled card of settings with lines between them.
-fn group<'a>(name: &'a str, items: Vec<El<'a>>) -> El<'a> {
+fn group<'a>(app: &App, name: &'a str, parts: &'static [Part], items: Vec<El<'a>>) -> El<'a> {
     let mut c = column![];
     for (i, item) in items.into_iter().enumerate() {
         if i > 0 {
@@ -52,7 +69,8 @@ fn group<'a>(name: &'a str, items: Vec<El<'a>>) -> El<'a> {
         }
         c = c.push(item);
     }
-    let title = container(one_line(name, 13.0).weight(Weight::Semibold).color(theme::subtext())).padding([0, 4]);
+    let title = one_line(name, 13.0).weight(Weight::Semibold).color(theme::subtext()).width(Fill);
+    let title = row![title, revert(app, parts, "Revert to default")].align_y(Center).padding(iced::Padding::ZERO.left(4));
     column![title, container(c).padding([4, 18]).width(Fill).style(theme::fill(theme::tint(0.045), theme::corner_radius().min(16.0)))].spacing(8).into()
 }
 
@@ -167,9 +185,9 @@ fn look(app: &App) -> Groups<'_> {
     }
 
     column![
-        group("Theme", theme),
-        group("Background", back),
-        group("Shape and text", vec![
+        group(app, "Theme", &[Part::Theme], theme),
+        group(app, "Background", &[Part::Background], back),
+        group(app, "Shape and text", &[Part::Shape], vec![
             item("Font", "", pick(app.fonts.clone(), Some(c.ui_font.clone()), Set::Font)),
             item("Size of everything", "", row(scales.map(|(v, label)| chip(label, (c.ui_scale - v).abs() < 0.01, Message::Set(Set::Scale(v))))).spacing(6).wrap()),
             item("Round corners", "", slide(0.0..=24.0, 1.0, c.corner_radius, format!("{:.0} px", c.corner_radius), Set::Radius)),
@@ -198,23 +216,23 @@ fn layout(app: &App) -> Groups<'_> {
     let columns = row(TableColumn::all().iter().map(|&t| chip(if t == TableColumn::TrackNumber { "Number" } else { t.label() }, cols.contains(&t), Message::ToggleColumn(t)))).spacing(6).wrap();
 
     column![
-        group("Window", vec![
+        group(app, "Window", &[Part::Window], vec![
             item("Sidebar", "In a narrow window it shrinks to icons by itself.", choices(&c.sidebar, &[("full", "Full"), ("icons", "Icons"), ("hidden", "Hidden")], |k| Set::Sidebar(k.into()))),
             item("Player bar", "", choices(on_off(c.player_position == "top"), &[("a", "Bottom"), ("b", "Top")], |k| Set::PlayerTop(k == "b"))),
             item("Progress bar", "", choices(on_off(c.progress_style == "edge"), &[("a", "Under the buttons"), ("b", "Along the edge")], |k| Set::EdgeProgress(k == "b"))),
             item("Lyrics panel", "Drag its edge to resize it.", choices(on_off(c.panel_side == "left"), &[("a", "Right"), ("b", "Left")], |k| Set::PanelLeft(k == "b"))),
         ]),
-        group("Player", vec![
+        group(app, "Player", &[Part::Player], vec![
             item("Visualiser", "Bars that move with the music, on the Now Playing page.", switch(c.show_visualizer, Set::Visualizer)),
-            item("Also in the player bar", "Softly, behind the buttons. Everything redraws 30 times a second for it.", switch(c.visualizer_in_bar, Set::VisualizerInBar)),
+            item("Also in the player bar", "Softly, behind the buttons. Everything redraws 60 times a second for it.", switch(c.visualizer_in_bar, Set::VisualizerInBar)),
             item("Visualiser style", "", choices(on_off(c.spectrum_style == "mirrored"), &[("b", "Mirrored"), ("a", "From the bottom")], |k| Set::Mirrored(k == "b"))),
             item("Cover size", "On the Now Playing page, if there is room.", slide(160.0..=640.0, 10.0, c.cover_size, format!("{:.0} px", c.cover_size), Set::CoverSize)),
         ]),
-        group("Song lists", vec![
+        group(app, "Song lists", &[Part::Lists], vec![
             item("Tidy names", "Shows songs from YouTube as title and artist, without “Official MV” and channel names. Your files don't change.", switch(c.clean_titles, Set::CleanTitles)),
             wide("Columns", "Right-click the column names in a list to put them in another order.", columns),
         ]),
-        group("Home page", home_items),
+        group(app, "Home page", &[Part::Home], home_items),
     ]
 }
 
@@ -258,19 +276,19 @@ fn lyrics(app: &App) -> Groups<'_> {
     }
 
     column![
-        group("Lyrics", vec![
+        group(app, "Lyrics", &[Part::Lyrics], vec![
             item("Look for lyrics online", "On LRCLIB, a free collection, which is sent the song's name, artist and length, and in YouTube's captions.", switch(c.lyrics_online, Set::LyricsOnline)),
             item("Text size", "", slide(14.0..=40.0, 1.0, c.lyrics_size, format!("{:.0} px", c.lyrics_size), Set::LyricsSize)),
             item("Alignment", "", choices(&c.lyrics_align, &[("left", "Left"), ("center", "Centre")], |k| Set::LyricsCentered(k == "center"))),
         ]),
-        group("Under and over each line", vec![
+        group(app, "Under and over each line", &[Part::LyricsExtras], vec![
             item("Translation", "Made by Google Translate: while this is on, the lyrics you open are sent there.", extra(Want::Translation)),
             item("Translate to", "", pick(targets, Some(Language(c.translate_to.clone())), |l: Language| Set::TranslateTo(l.0))),
             item("Pronunciation", "In Latin letters: romaji, pinyin, romaja and so on. For Arabic, Hebrew and the languages of India, Google Translate is asked.", extra(Want::Pronunciation)),
             item("Furigana", "Over the kanji of Japanese songs.", extra(Want::Furigana)),
             item("Pinyin above", "Over the characters of Chinese songs.", extra(Want::PinyinAbove)),
         ]),
-        group("Languages of your songs", languages),
+        group(app, "Languages of your songs", &[], languages),
     ]
 }
 
@@ -279,7 +297,7 @@ fn lyrics(app: &App) -> Groups<'_> {
 fn video(app: &App) -> Groups<'_> {
     let c = &app.cfg;
     let qualities: [(u32, &str); 9] = [(0, "Auto"), (240, "240p"), (360, "360p"), (480, "480p"), (720, "720p"), (1080, "1080p"), (1440, "1440p"), (2160, "4K"), (4320, "8K")];
-    column![group("Video", vec![
+    column![group(app, "Video", &[Part::Video], vec![
         wide("Quality", "Auto picks what fits the window. If a video isn't available in the chosen quality, the next lower one plays.", row(qualities.map(|(q, label)| chip(label, c.video_quality == q, Message::Set(Set::VideoQuality(q))))).spacing(6).wrap()),
         item("Decode on the graphics card", "Lighter on the processor, but takes video memory. If it doesn't work, the processor takes over.", switch(c.video_hardware, Set::VideoHardware)),
         item("Hold the picture back", "If the picture is ahead of the sound, as with some Bluetooth headphones.", slide(0.0..=600.0, 10.0, c.video_delay_ms as f32, format!("{} ms", c.video_delay_ms), |v| Set::VideoDelay(v as i32))),
@@ -301,13 +319,22 @@ fn library(app: &App) -> Groups<'_> {
     if hidden > 0 {
         lib.push(item("Hidden artists and albums", hidden.to_string(), labelled(icons::VISIBILITY, "Show all", theme::secondary, Message::Unhide)));
     }
+    let deleted = crate::catalog::deleted();
+    if !deleted.is_empty() {
+        lib.push(item("Deleted albums and genres", deleted.join(", "), labelled(icons::HISTORY, "Bring back", theme::secondary, Message::BringBackDeleted)));
+    }
+    lib.push(item(
+        "Look up albums, genres and pictures of artists",
+        "Sends the names of your songs and artists to Apple's music catalogue and YouTube. Your files don't change, and what you type in yourself stays.",
+        switch(c.look_up, Set::LookUp),
+    ));
     column![
-        group("Library", lib),
-        group("Adding from YouTube", vec![
+        group(app, "Library", &[Part::Library], lib),
+        group(app, "Adding from YouTube", &[Part::Downloads], vec![
             item("Format", "", choices(&c.yt_dlp_format, &formats, |f| Set::DownloadFormat(f.into()))),
             item("Quality", "In kilobits per second.", choices(&c.yt_dlp_quality, &qualities, |q| Set::DownloadQuality(q.into()))),
         ]),
-        group("Playback", vec![
+        group(app, "Playback", &[Part::Playback], vec![
             item("Arrow keys jump by", "", choices(&c.seek_step.to_string(), &[("5", "5 s"), ("10", "10 s"), ("15", "15 s"), ("30", "30 s")], |n| Set::SeekStep(n.parse().unwrap_or(5)))),
             item("Tell me when a song starts", "A notification with its name.", switch(c.notifications, Set::Notifications)),
             item("Keyboard shortcuts", "", labelled(icons::KEYBOARD, "Show", theme::secondary, Message::OpenDialog(crate::app::Dialog::Shortcuts))),
@@ -318,11 +345,11 @@ fn library(app: &App) -> Groups<'_> {
 fn bot(app: &App) -> Groups<'_> {
     let c = &app.cfg;
     column![
-        group("Discord bot", vec![
+        group(app, "Discord bot", &[Part::Bot], vec![
             item("The bot's data folder", "Where YoutubeMusicDiscordBot keeps its queue.", line("Folder", &c.bot_data_dir, Set::BotDir).width(300)),
             item("Get its queue as a playlist", "", labelled(icons::SMART_TOY, "Get", theme::secondary, Message::GetFromBot)),
         ]),
-        group("About", vec![
+        group(app, "About", &[], vec![
             item(crate::app::APP_NAME, format!("Version {}. Free software (MIT), built on lavanda.", env!("CARGO_PKG_VERSION")), space()),
             item("Thanks to", "LRCLIB for the lyrics, yt-dlp and FFmpeg for YouTube, MeCab for Japanese, the phrase-pinyin-data and OpenCC projects for Chinese, and Inter and Material Symbols for the look.", space()),
         ]),

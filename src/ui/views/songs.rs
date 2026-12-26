@@ -9,8 +9,9 @@ use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{button, column, container, hover, keyed_column, mouse_area, row, scrollable, space, stack};
 use iced::{mouse, Alignment, Center, Element, Fill, Length};
 
-use super::{chip, cover, heading, icon_button, labelled, length_text, one_line, placeholder, quiet, El};
+use super::{chip, cover, group_cover, heading, icon_button, labelled, length_text, one_line, placeholder, quiet, El};
 use crate::app::{count, App, Field, Menu, Message, Page, SongRef, LIST_ID};
+use crate::library::models::same_name;
 use crate::persist::{self, TableColumn};
 use crate::ui::{icons, theme};
 
@@ -51,9 +52,9 @@ fn each_row<'a>(app: &'a App, mut f: impl FnMut(f32, f32, Result<usize, &'a str>
     let h = row_height(app);
     let mut album: Option<&str> = None;
     for (i, song) in app.list.iter().enumerate() {
-        if app.grouped && album != Some(&song.track.album) {
-            album = Some(&song.track.album);
-            f(y, ALBUM, Err(&song.track.album));
+        if app.grouped && !album.is_some_and(|a| same_name(a, &song.album)) {
+            album = Some(&song.album);
+            f(y, ALBUM, Err(&song.album));
             y += ALBUM;
         }
         f(y, h, Ok(i));
@@ -126,9 +127,11 @@ fn header(app: &App) -> El<'_> {
         _ => ("Library", "Songs".into(), icons::LIBRARY_MUSIC),
     };
     let radius = theme::small_radius();
-    let picture: El<'_> = match (&app.page, songs.first()) {
-        (Page::Artist(_) | Page::Album(_) | Page::Genre(_) | Page::Playlist(_), Some(s)) => cover(app, s.path(), size, radius),
-        (Page::Liked | Page::Recent | Page::MostPlayed | Page::Songs, _) => container(icons::filled(glyph, size * 0.42).color(theme::on(theme::accent())))
+    let picture: El<'_> = match (&app.page, app.group_of(&app.page), songs.first()) {
+        (Page::Artist(_), Some(g), _) => group_cover(app, g, size, size / 2.0),
+        (_, Some(g), _) => group_cover(app, g, size, radius),
+        (Page::Artist(_) | Page::Album(_) | Page::Genre(_) | Page::Playlist(_), None, Some(s)) => cover(app, s.path(), size, radius),
+        (Page::Liked | Page::Recent | Page::MostPlayed | Page::Songs, ..) => container(icons::filled(glyph, size * 0.42).color(theme::on(theme::accent())))
             .center(size)
             .style(move |t: &iced::Theme| {
                 let mut s = theme::gradient(theme::accent(), theme::lerp_color(theme::accent(), theme::base(), 0.55), 135.0)(t);
@@ -141,7 +144,7 @@ fn header(app: &App) -> El<'_> {
     let total: Duration = songs.iter().map(|s| s.track.duration).sum();
     let mut about = format!("{} · {}", count(songs.len(), "song", "songs"), length_text(total));
     if let (Page::Album(_), Some(s)) = (&app.page, songs.first()) {
-        let same = songs.iter().all(|o| o.artist == s.artist);
+        let same = songs.iter().all(|o| same_name(&o.artist, &s.artist));
         about = format!("{} · {about}", if same { &s.artist } else { "Various artists" });
     }
     let more: El<'_> = match &app.page {
@@ -290,10 +293,10 @@ fn song_row<'a>(app: &'a App, i: usize, columns: &[TableColumn]) -> El<'a> {
                 row![hover(cover(app, &path, thumb, radius), play), names.width(Fill)].spacing(14).align_y(Center).into()
             }
             TableColumn::Artist => link(song.artist.clone(), 13.5, Page::Artist(song.artist.clone())),
-            TableColumn::Album if t.album.is_empty() => space().into(),
-            TableColumn::Album => link(t.album.clone(), 13.5, Page::Album(t.album.clone())),
-            TableColumn::Genre if t.genre.is_empty() => space().into(),
-            TableColumn::Genre => link(t.genre.clone(), 13.5, Page::Genre(t.genre.clone())),
+            TableColumn::Album if song.album.is_empty() => space().into(),
+            TableColumn::Album => link(song.album.clone(), 13.5, Page::Album(song.album.clone())),
+            TableColumn::Genre if song.genre.is_empty() => space().into(),
+            TableColumn::Genre => link(song.genre.clone(), 13.5, Page::Genre(song.genre.clone())),
             TableColumn::Year => number(t.year),
             TableColumn::DiscNumber => number(t.disc_number),
             TableColumn::Duration => quiet(t.duration_str(), 13.0).into(),

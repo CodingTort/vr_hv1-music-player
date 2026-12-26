@@ -1,7 +1,6 @@
-//! The visualiser: bars that jump with the music. It reads the newest levels
-//! as it draws, 30 times a second, and stops once the bars have settled.
+//! The visualiser: bars that jump with the music. It asks for the levels as
+//! it draws, and stops once the bars have settled.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,16 +11,17 @@ use iced::advanced::{mouse, Clipboard, Renderer as _, Shell};
 use iced::{window, Border, Element, Event, Length, Rectangle, Renderer, Size, Theme};
 
 use crate::app::Message;
-use crate::audio::spectrum::Live;
+use crate::audio::spectrum::{arrange, Live};
 use crate::clock::Clock;
 use crate::ui::theme;
 
-const FRAME: Duration = Duration::from_millis(33);
+/// 60 times a second.
+const FRAME: Duration = Duration::from_micros(16_667);
 
 pub struct Bars {
     live: Arc<Live>,
     clock: Arc<Clock>,
-    /// Up and down from the middle, or up from the bottom.
+    /// From the middle to all sides, or up from the bottom.
     mirrored: bool,
     height: f32,
     opacity: f32,
@@ -40,8 +40,7 @@ impl Bars {
 
 #[derive(Default)]
 struct State {
-    fresh: Vec<f32>,
-    shown: RefCell<Vec<f32>>,
+    levels: Vec<f32>,
     last: Option<Instant>,
 }
 
@@ -65,37 +64,28 @@ impl Widget<Message, Theme, Renderer> for Bars {
     fn update(&mut self, tree: &mut Tree, event: &Event, _layout: Layout<'_>, _cursor: mouse::Cursor, _renderer: &Renderer, _clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, _viewport: &Rectangle) {
         let Event::Window(window::Event::RedrawRequested(now)) = event else { return };
         let state = tree.state.downcast_mut::<State>();
-        let playing = self.clock.is_playing();
-        let due = state.last.is_none_or(|t| *now >= t + FRAME - Duration::from_millis(4));
-        let shown = state.shown.get_mut();
-        if due {
+        if state.last.is_none_or(|t| *now >= t + FRAME - Duration::from_millis(4)) {
             state.last = Some(*now);
-            self.live.read(&mut state.fresh);
-            shown.resize(state.fresh.len(), 0.0);
-            for (bar, &level) in shown.iter_mut().zip(&state.fresh) {
-                let level = if playing { level } else { 0.0 };
-                // Up with a hit, down more slowly, so beats stay readable.
-                *bar += (level - *bar) * if level > *bar { 0.7 } else { 0.25 };
-            }
+            state.levels = self.live.bars(*now);
         }
-        if playing || shown.iter().any(|b| *b > 0.004) {
+        if self.clock.is_playing() || state.levels.iter().any(|l| *l > 0.004) {
             shell.request_redraw_at(state.last.unwrap_or(*now) + FRAME);
         }
     }
 
     fn draw(&self, tree: &Tree, renderer: &mut Renderer, _theme: &Theme, _style: &renderer::Style, layout: Layout<'_>, _cursor: mouse::Cursor, _viewport: &Rectangle) {
-        let levels = tree.state.downcast_ref::<State>().shown.borrow();
+        let levels = &tree.state.downcast_ref::<State>().levels;
         let b = layout.bounds();
         if levels.is_empty() || b.width < 8.0 {
             return;
         }
         // As many bars as fit, spread over the whole width.
-        let n = ((b.width / 5.0) as usize).clamp(1, levels.len());
+        let most = if self.mirrored { 2 * levels.len() } else { levels.len() };
+        let n = ((b.width / 5.0) as usize).clamp(1, most);
         let slot = b.width / n as f32;
         let bar = (slot * 0.6).max(2.0);
         let color = theme::accent();
-        for i in 0..n {
-            let level = levels[i * levels.len() / n].clamp(0.0, 1.0);
+        for (i, level) in arrange(levels, n, self.mirrored).into_iter().enumerate() {
             // At rest a row of dots.
             let h = (level * b.height).max(bar.min(4.0));
             let y = if self.mirrored { b.center_y() - h / 2.0 } else { b.y + b.height - h };

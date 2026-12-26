@@ -3,37 +3,37 @@
 //! dialogs and menus.
 
 mod dialogs;
-mod home;
+pub mod home;
 mod menus;
 mod now;
 mod panel;
 mod player_bar;
 mod settings;
-mod sidebar;
+pub mod sidebar;
 pub mod songs;
 
 use std::path::Path;
 use std::time::Duration;
 
 use iced::font::Weight;
-use iced::widget::{button, column, container, image, mouse_area, opaque, row, sensor, space, stack, text_input, tooltip};
+use iced::widget::{button, container, image, mouse_area, opaque, row, sensor, space, stack, text_input, tooltip};
 use iced::{mouse, Alignment, Center, Color, ContentFit, Element, Fill};
 
-use crate::app::{App, Drag, Message, Page, SEARCH_ID};
+use crate::app::{App, Drag, Group, Message, Page, SEARCH_ID};
 use crate::ui::widgets::one_line::{one_line, OneLine};
+use crate::ui::widgets::Panes;
 use crate::ui::{icons, theme};
 
 type El<'a> = Element<'a, Message>;
 
 pub fn root(app: &App) -> El<'_> {
-    let page = if app.now_open { now::view(app) } else { main(app) };
     // Always the same number of layers: what is typed in a dialog would be
     // lost if a layer under it came or went.
     let toast = match app.status() {
         Some(s) => container(container(text(s).size(13)).padding([10, 18]).max_width(560).style(theme::popup))
             .width(Fill)
             .height(Fill)
-            .padding(iced::Padding::ZERO.bottom(if app.cfg.player_position == "top" { 24.0 } else { 112.0 }))
+            .padding(iced::Padding::ZERO.bottom(112.0 - 88.0 * app.glide.now.bar_top))
             .align_x(Center)
             .align_y(Alignment::End)
             .into(),
@@ -41,7 +41,7 @@ pub fn root(app: &App) -> El<'_> {
     };
     let dialog = app.dialog.as_ref().map_or_else(none, |d| dialogs::view(app, d));
     let menu = app.menu.as_ref().map_or_else(none, |(m, at)| menus::view(app, m, *at));
-    stack![background(app), page, toast, dialog, menu].width(Fill).height(Fill).into()
+    stack![background(app), main(app), toast, dialog, menu].width(Fill).height(Fill).into()
 }
 
 fn none<'a>() -> El<'a> {
@@ -49,37 +49,31 @@ fn none<'a>() -> El<'a> {
 }
 
 fn main(app: &App) -> El<'_> {
-    let glass = app.glass();
-    let panel_box = |p| container(panel::view(app, p)).style(theme::panel(glass)).height(Fill);
-    let side = match app.sidebar() {
-        "hidden" => none(),
-        "icons" => row![container(sidebar::narrow(app)).width(68).height(Fill).style(theme::panel(glass)), space().width(theme::GAP)].into(),
-        _ => row![container(sidebar::view(app)).width(app.sidebar_width).height(Fill).style(theme::panel(glass)), handle(Drag::Sidebar)].into(),
-    };
-    let page = container(match &app.page {
+    let at = app.glide.now;
+    let framed = |content| framed(app, content);
+    let page = match &app.page {
         Page::Home => home::view(app),
         Page::Artists | Page::Albums | Page::Genres => home::grid(app),
         Page::Settings(section) => settings::view(app, *section),
         _ => songs::view(app),
-    })
-    .width(Fill)
-    .height(Fill)
-    .clip(true)
-    .style(theme::panel(glass));
+    };
+    let beside = app.panel_beside();
+    let parts = Panes {
+        sidebar: if at.sidebar > 0.0 { framed(sidebar::view(app)) } else { none() },
+        sidebar_handle: if app.sidebar() == "full" { handle(Drag::Sidebar) } else { none() },
+        page: framed(page),
+        panel_handle: if at.panel > 0.0 && beside.is_some() { handle(Drag::Panel) } else { none() },
+        // Until it is gone, the panel shows what was in it.
+        panel: if at.panel > 0.0 && at.now_playing < 1.0 { framed(panel::view(app, app.last_panel, false)) } else { none() },
+        top_bar: top_bar(app),
+        player_bar: player_bar::view(app),
+        now_playing: if at.now_playing > 0.0 { now::view(app) } else { none() },
+    };
+    parts.arranged(at, beside, app.glide.is_moving(), now::fills_the_window(app))
+}
 
-    let middle: El<'_> = match (app.side_panel(), app.panel_beside()) {
-        (None, _) => row![side, page].into(),
-        (Some(p), None) => row![side, panel_box(p).width(Fill)].into(),
-        (Some(p), Some(w)) if app.cfg.panel_side == "left" => row![side, panel_box(p).width(w), handle(Drag::Panel), page].into(),
-        (Some(p), Some(w)) => row![side, page, handle(Drag::Panel), panel_box(p).width(w)].into(),
-    };
-    let middle = container(middle).height(Fill);
-    let content = if app.cfg.player_position == "top" {
-        column![player_bar::view(app), top_bar(app), middle]
-    } else {
-        column![top_bar(app), middle, player_bar::view(app)]
-    };
-    content.spacing(theme::GAP).padding(theme::GAP).into()
+fn framed<'a>(app: &App, content: El<'a>) -> El<'a> {
+    container(content).width(Fill).height(Fill).clip(true).style(theme::panel(app.glass())).into()
 }
 
 /// The gap between two panels, for dragging them wider or narrower.
@@ -107,8 +101,10 @@ fn top_bar(app: &App) -> El<'_> {
     } else {
         icon_button(icons::ADD, 20.0, "Add music from YouTube (Y)", Some(Message::OpenYoutube))
     };
-    let side = if app.cfg.sidebar == "hidden" {
-        icon_button(icons::MENU, 20.0, "Show the sidebar", Some(Message::Set(crate::app::Set::Sidebar("full".into()))))
+    let hidden = 1.0 - app.glide.now.sidebar;
+    let side: El<'_> = if hidden > 0.0 {
+        let show = icon_button(icons::MENU, 20.0, "Show the sidebar", Some(Message::Set(crate::app::Set::Sidebar("full".into()))));
+        container(show).width(36.0 * hidden).clip(true).into()
     } else {
         none()
     };
@@ -216,6 +212,13 @@ fn cover<'a>(app: &'a App, path: &Path, size: f32, radius: f32) -> El<'a> {
     }
     let wanted = path.to_path_buf();
     sensor(picture).key(wanted.clone()).anticipate(200).on_show(move |_| Message::ThumbWanted(wanted.clone(), large)).into()
+}
+
+/// The picture of an artist or album, fetched once it comes into view.
+fn group_cover<'a>(app: &'a App, g: &Group, size: f32, radius: f32) -> El<'a> {
+    let shown = cover(app, &g.cover, size, radius);
+    let Some(wanted) = g.picture.clone() else { return shown };
+    sensor(shown).key(wanted.clone()).anticipate(200).on_show(move |_| Message::PictureWanted(wanted.clone())).into()
 }
 
 fn placeholder<'a>(glyph: char, size: f32, radius: f32) -> El<'a> {

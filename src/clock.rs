@@ -12,15 +12,21 @@ use std::time::{Duration, Instant};
 const MAX_CARRY: Duration = Duration::from_millis(250);
 
 struct Inner {
+    /// How much of the song the sound device had been handed `at` that time.
     base: Duration,
     at: Instant,
     playing: bool,
     duration: Duration,
     epoch: u64,
+    /// Where the song or the last seek started: nothing before it is heard.
+    from: Duration,
+    /// From being handed over to being heard: the device's queue, the way to
+    /// a Bluetooth headset.
+    delay: Duration,
 }
 
 impl Inner {
-    fn now(&self, now: Instant) -> Duration {
+    fn handed_over(&self, now: Instant) -> Duration {
         if self.playing {
             self.base + now.saturating_duration_since(self.at).min(MAX_CARRY)
         } else {
@@ -33,7 +39,15 @@ pub struct Clock(Mutex<Inner>);
 
 impl Default for Clock {
     fn default() -> Self {
-        Clock(Mutex::new(Inner { base: Duration::ZERO, at: Instant::now(), playing: false, duration: Duration::ZERO, epoch: 0 }))
+        Clock(Mutex::new(Inner {
+            base: Duration::ZERO,
+            at: Instant::now(),
+            playing: false,
+            duration: Duration::ZERO,
+            epoch: 0,
+            from: Duration::ZERO,
+            delay: Duration::ZERO,
+        }))
     }
 }
 
@@ -44,7 +58,15 @@ impl Clock {
 
     /// The position being heard.
     pub fn position(&self) -> Duration {
-        self.with(|c| c.now(Instant::now()))
+        self.with(|c| c.handed_over(Instant::now()).saturating_sub(c.delay).max(c.from))
+    }
+
+    pub fn delay(&self) -> Duration {
+        self.with(|c| c.delay)
+    }
+
+    pub fn set_delay(&self, delay: Duration) {
+        self.with(|c| c.delay = delay);
     }
 
     /// The file's own length; zero while unknown.
@@ -72,6 +94,7 @@ impl Clock {
     pub fn jump(&self, to: Duration) {
         self.with(|c| {
             c.base = to;
+            c.from = to;
             c.at = Instant::now();
             c.epoch += 1;
         });
@@ -80,24 +103,24 @@ impl Clock {
     pub fn set_playing(&self, playing: bool) {
         self.with(|c| {
             let now = Instant::now();
-            c.base = c.now(now);
+            c.base = c.handed_over(now);
             c.at = now;
             c.playing = playing;
         });
     }
 
-    /// What the audio thread hears for the song or seek `epoch` began. Sound
-    /// is handed to the device in blocks, so reports are uneven by a few
+    /// How much of the song or seek `epoch` began has been handed to the
+    /// device. That happens in blocks, so reports are uneven by a few
     /// milliseconds: small differences are blended in, to keep video smooth.
-    pub fn report(&self, epoch: u64, heard: Duration, duration: Duration) {
+    pub fn report(&self, epoch: u64, handed: Duration, duration: Duration) {
         self.with(|c| {
             if c.epoch != epoch {
                 return; // from before the last seek
             }
             let now = Instant::now();
-            let guess = c.now(now).as_secs_f64();
-            let off = heard.as_secs_f64() - guess;
-            c.base = if c.playing && off.abs() < 0.08 { Duration::from_secs_f64((guess + off * 0.1).max(0.0)) } else { heard };
+            let guess = c.handed_over(now).as_secs_f64();
+            let off = handed.as_secs_f64() - guess;
+            c.base = if c.playing && off.abs() < 0.08 { Duration::from_secs_f64((guess + off * 0.1).max(0.0)) } else { handed };
             c.at = now;
             c.duration = duration;
         });
@@ -135,5 +158,32 @@ mod tests {
         c.set_playing(true);
         std::thread::sleep(Duration::from_millis(400));
         assert!(c.position() <= held + MAX_CARRY, "no report for 400 ms: the clock waits");
+    }
+
+    #[test]
+    fn tells_what_is_heard_not_what_was_handed_over() {
+        let ms = Duration::from_millis;
+        let c = Clock::default();
+        c.set_delay(ms(200));
+        c.start();
+        // The song's first moment is on its way: the song hasn't begun yet.
+        c.report(c.epoch(), ms(120), Duration::ZERO);
+        assert_eq!(c.position(), Duration::ZERO);
+        c.report(c.epoch(), ms(10_000), Duration::ZERO);
+        assert!(c.position() >= ms(9_800) && c.position() < ms(9_900));
+        // A pause and going on again don't move it.
+        c.set_playing(false);
+        let held = c.position();
+        c.set_playing(true);
+        assert!(c.position() - held < ms(20));
+        // A seek shows at once where it goes, and never less than that.
+        c.jump(ms(60_000));
+        assert_eq!(c.position(), ms(60_000));
+        c.report(c.epoch(), ms(60_050), Duration::ZERO);
+        assert_eq!(c.position(), ms(60_000));
+        // Backwards too, and while paused.
+        c.set_playing(false);
+        c.jump(ms(5_000));
+        assert_eq!(c.position(), ms(5_000));
     }
 }

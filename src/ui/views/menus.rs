@@ -5,7 +5,7 @@ use iced::widget::{button, column, container, opaque, pin, row, scrollable, spac
 use iced::{Center, Fill, Point};
 
 use super::{one_line, quiet, scrim, songs::thin, text, El};
-use crate::app::{count, App, Menu, Message, Page, Set, VideoState};
+use crate::app::{count, shows_cover, App, Dialog, Menu, Message, Page, Set, VideoState};
 use crate::persist::{self, TableColumn};
 use crate::ui::{icons, theme};
 
@@ -78,8 +78,8 @@ fn entries(app: &App, menu: &Menu) -> Vec<Entry> {
             e.push(Line);
             if let (1, Some(s)) = (paths.len(), first) {
                 e.push(item(icons::ARTIST, "Go to artist", Message::Go(Page::Artist(s.artist.clone()))));
-                if !s.track.album.is_empty() {
-                    e.push(item(icons::ALBUM, "Go to album", Message::Go(Page::Album(s.track.album.clone()))));
+                if !s.album.is_empty() {
+                    e.push(item(icons::ALBUM, "Go to album", Message::Go(Page::Album(s.album.clone()))));
                 }
                 if app.is_current(s.path()) {
                     e.push(item(icons::REFRESH, "Look for the lyrics again", Message::LyricsReload));
@@ -105,8 +105,19 @@ fn entries(app: &App, menu: &Menu) -> Vec<Entry> {
                 Line,
                 item(icons::EDIT, "Edit details…", Message::EditTags(paths)),
             ];
+            if let Page::Artist(name) = page {
+                if shows_cover(name) && app.cfg.look_up {
+                    e.push(item(icons::ARTIST, "Show their own picture", Message::ShowCover(name.clone(), false)));
+                } else if app.group_of(page).and_then(|g| g.picture.as_ref()).is_some_and(|p| p.is_here()) {
+                    e.push(item(icons::IMAGE, "Show a song's cover instead", Message::ShowCover(name.clone(), true)));
+                }
+            }
             if matches!(page, Page::Artist(_) | Page::Album(_)) {
                 e.push(item(icons::VISIBILITY_OFF, "Hide from this list", Message::Hide(page.clone())));
+            }
+            if page.album_or_genre().is_some() {
+                e.push(Line);
+                e.push(Danger(icons::DELETE, "Delete…".into(), Message::OpenDialog(Dialog::DeleteGroup(page.clone()))));
             }
             e
         }

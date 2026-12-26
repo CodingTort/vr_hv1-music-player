@@ -12,7 +12,8 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::audio::{AudioCommand, AudioEvent, AudioPlayer, MprisCommand, MprisUpdate, PlaybackState};
-use crate::library::models::{Song, Track};
+use crate::catalog::{self, Kind};
+use crate::library::models::{same_name, Song, Track};
 use crate::lyrics::{Book, LyricLine, Query, Want};
 use crate::youtube::YtResult;
 
@@ -28,6 +29,8 @@ pub enum Job {
     YtDownloaded(String, Result<Option<PathBuf>, String>),
     ImportDownloaded(Result<Option<PathBuf>, String>),
     Scanned(Vec<Song>, Rescan),
+    /// The music catalogue was asked about some songs.
+    LookedUp(Result<(), String>),
     Cover(PathBuf, Option<image::RgbaImage>),
     /// Where a video (by its id) can be streamed from.
     Video(String, Result<Arc<crate::video::Info>, String>),
@@ -226,6 +229,8 @@ pub const TAG_FIELDS: [&str; 7] = ["Title", "Artist", "Album", "Genre", "Year", 
 
 pub struct TagEditor {
     pub path: PathBuf,
+    /// The album and genre it opened with, which may not be the file's own.
+    shown: [String; 2],
     pub fields: Vec<Input>,
     pub cursor: usize,
     pub error: Option<String>,
@@ -242,6 +247,8 @@ pub enum Modal {
     ConfirmDelete(String),
     /// Songs (path, title) waiting for the delete confirmation.
     ConfirmDeleteSongs(Vec<(PathBuf, String)>),
+    /// An album or genre waiting for it.
+    ConfirmDeleteGroup(Group, String),
     YouTube(YtDialog),
     Tags(TagEditor),
     Settings(Settings),
@@ -308,6 +315,8 @@ pub struct App {
 
     // Library
     pub tracks: Vec<Song>,
+    /// The music catalogue is being asked for albums and genres.
+    pub looking_up: bool,
     pub nav: Vec<Nav>,
     pub nav_cursor: usize,
     pub source: Source,
@@ -383,6 +392,7 @@ pub struct App {
     pub theme_mode: String,
     pub theme_preset: String,
     pub lyrics_online: bool,
+    pub look_up: bool,
     /// YoutubeMusicDiscordBot's data folder (playlist_cache.json lives here).
     pub bot_data_dir: String,
     theme_name: String,
@@ -407,6 +417,7 @@ impl App {
             rt,
             jobs,
             tracks,
+            looking_up: false,
             nav: Vec::new(),
             nav_cursor: 0,
             source: Source::Nav(Nav::Songs),
@@ -456,6 +467,7 @@ impl App {
             theme_mode: cfg.theme_mode.clone(),
             theme_preset: cfg.theme_preset.clone(),
             lyrics_online: cfg.lyrics_online,
+            look_up: cfg.look_up,
             bot_data_dir: cfg.bot_data_dir.clone(),
             theme_name: crate::theme::read_current_theme_name(),
             theme_checked: Instant::now(),
@@ -469,6 +481,7 @@ impl App {
         app.rebuild_nav();
         app.refresh_items();
         app.publish_initial_mpris();
+        app.look_up_albums();
         app
     }
 
@@ -548,6 +561,11 @@ impl App {
             Group::Album => &t.album,
             Group::Genre => &t.genre,
         }
+    }
+
+    /// The songs of an artist, album or genre.
+    pub fn songs_of(&self, g: Group, name: &str) -> Vec<&Song> {
+        self.tracks.iter().filter(|t| same_name(Self::group_key(t, g), name)).collect()
     }
 
     fn library_order(&self, mut idx: Vec<usize>) -> Vec<usize> {
@@ -731,6 +749,53 @@ impl App {
             }
             Rescan::AfterDownload | Rescan::AfterDelete => {}
             Rescan::AfterImport => self.finish_import(),
+        }
+        self.look_up_albums();
+    }
+
+    /// Has the music catalogue asked about songs with no known album or
+    /// genre, a few at a time so that they show up soon.
+    fn look_up_albums(&mut self) {
+        let some: Vec<_> = self.tracks.iter().filter_map(|t| t.ask.clone()).take(8).collect();
+        if self.looking_up || some.is_empty() {
+            return;
+        }
+        self.looking_up = true;
+        let jobs = self.jobs.clone();
+        self.rt.spawn(async move {
+            let _ = jobs.send(Job::LookedUp(catalog::look_up(some).await));
+        });
+    }
+
+    /// The songs' albums and genres again, after something changed about
+    /// them. What is selected stays selected, and an open album open.
+    fn rename_songs(&mut self) {
+        let clean = crate::config::get().clean_titles;
+        let song = self.selected_track();
+        let group = match &self.items {
+            Items::Groups(_, all) => all.get(self.cursor).map(|(name, _)| name.clone()),
+            Items::Tracks(_) => None,
+        };
+        for t in &mut self.tracks {
+            *t = Song::new(t.track.clone(), clean);
+        }
+        if let Source::Group(g, name) = &self.source {
+            if self.songs_of(*g, name).is_empty() {
+                let now = song.map(|i| Self::group_key(&self.tracks[i], *g)).filter(|now| !now.is_empty() && !name.is_empty());
+                self.source = now.map_or(Source::Nav(Nav::Groups(*g)), |now| Source::Group(*g, now.into()));
+            }
+        }
+        if matches!(&self.modal, Some(Modal::ConfirmDeleteGroup(g, name)) if self.songs_of(*g, name).is_empty()) {
+            self.modal = None;
+        }
+        self.refresh_items();
+        let at = match &self.items {
+            Items::Tracks(all) => all.iter().position(|i| Some(*i) == song),
+            Items::Groups(_, all) => all.iter().position(|(name, _)| Some(name) == group.as_ref()),
+        };
+        self.cursor = at.unwrap_or(self.cursor);
+        if let Some(phone) = &self.phone {
+            phone.set_library(&self.tracks);
         }
     }
 
@@ -1330,6 +1395,14 @@ impl App {
                 self.import_next();
             }
             Job::Scanned(tracks, why) => self.on_scanned(tracks, why),
+            Job::LookedUp(result) => {
+                self.looking_up = false;
+                self.rename_songs();
+                // Without a connection, at the next start or scan.
+                if result.is_ok() {
+                    self.look_up_albums();
+                }
+            }
             Job::PhoneAddresses(a) => self.phone_addresses = a,
         }
     }
@@ -1609,6 +1682,21 @@ impl App {
         }
     }
 
+    /// Deletes an album or genre. Its songs stay, unless `songs_too`.
+    pub fn delete_group(&mut self, group: Group, name: &str, songs_too: bool) {
+        if songs_too {
+            return self.delete_songs(self.songs_of(group, name).iter().map(|t| (t.path.clone(), t.title.clone())).collect());
+        }
+        catalog::delete(if group == Group::Album { Kind::Album } else { Kind::Genre }, name);
+        self.rename_songs();
+        self.info(format!("Deleted “{name}”. Its songs are still in your library."));
+    }
+
+    pub fn bring_back_deleted(&mut self) {
+        catalog::bring_back_deleted();
+        self.rename_songs();
+    }
+
     fn export_playlist(&mut self, name: &str, path: &str) {
         let path = crate::config::expand_tilde(path);
         let paths = crate::persist::get(|db| db.playlists.get(name).cloned().unwrap_or_default());
@@ -1742,39 +1830,51 @@ impl App {
             self.info("Select a song to edit its tags");
             return;
         };
-        let t = &self.tracks[idx].track;
+        let song = &self.tracks[idx];
+        let t = &song.track;
+        let shown = [song.album.clone(), song.genre.clone()];
         let num = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
         let fields = vec![
             Input::new(&t.title),
             Input::new(&t.artist),
-            Input::new(&t.album),
-            Input::new(&t.genre),
+            Input::new(&shown[0]),
+            Input::new(&shown[1]),
             Input::new(num(t.year)),
             Input::new(num(t.track_number)),
             Input::new(num(t.disc_number)),
         ];
-        self.modal = Some(Modal::Tags(TagEditor { path: t.path.clone(), fields, cursor: 0, error: None }));
+        self.modal = Some(Modal::Tags(TagEditor { path: t.path.clone(), shown, fields, cursor: 0, error: None }));
     }
 
     pub fn save_tags(&mut self) {
         let Some(Modal::Tags(ed)) = &mut self.modal else { return };
-        let f: Vec<String> = ed.fields.iter().map(|i| i.text.trim().to_string()).collect();
+        let mut f: Vec<String> = ed.fields.iter().map(|i| i.text.trim().to_string()).collect();
         let num = |s: &str| -> Result<Option<u32>, ()> { if s.is_empty() { Ok(None) } else { s.parse().map(Some).map_err(|_| ()) } };
         let (Ok(year), Ok(track), Ok(disc)) = (num(&f[4]), num(&f[5]), num(&f[6])) else {
             ed.error = Some("Year, track and disc must be numbers".into());
             return;
         };
         let path = ed.path.clone();
+        let Some(t) = self.tracks.iter_mut().find(|t| t.path == path).map(|t| &mut t.track) else { return };
+        // An album or genre left as it was stays as it is in the file.
+        let typed = [f[2] != ed.shown[0], f[3] != ed.shown[1]];
+        for (i, in_file) in [(2, &t.album), (3, &t.genre)] {
+            if !typed[i - 2] {
+                f[i].clone_from(in_file);
+            }
+        }
         match crate::library::scanner::write_tags(&path, &f[0], &f[1], &f[2], &f[3], track, disc, None, year) {
             Ok(()) => {
-                if let Some(t) = self.tracks.iter_mut().find(|t| t.path == path) {
-                    let mut new = t.track.clone();
-                    [&mut new.title, &mut new.artist, &mut new.album, &mut new.genre].into_iter().zip(&f).for_each(|(tag, text)| tag.clone_from(text));
-                    (new.year, new.track_number, new.disc_number) = (year, track, disc);
-                    *t = Song::new(new, crate::config::get().clean_titles);
+                [&mut t.title, &mut t.artist, &mut t.album, &mut t.genre].into_iter().zip(&f).for_each(|(tag, text)| tag.clone_from(text));
+                (t.year, t.track_number, t.disc_number) = (year, track, disc);
+                for (typed, kind, name) in [(typed[0], Kind::Album, &f[2]), (typed[1], Kind::Genre, &f[3])] {
+                    if typed {
+                        catalog::typed(kind, name, [path.clone()]);
+                    }
                 }
                 self.modal = None;
-                self.refresh_items();
+                self.rename_songs();
+                self.look_up_albums();
                 self.info("Tags saved");
             }
             Err(e) => ed.error = Some(format!("Couldn't save: {e}")),
@@ -1783,7 +1883,8 @@ impl App {
 
     // ── Settings ─────────────────────────────────────────────────────────────
 
-    pub const SETTINGS: [&'static str; 5] = ["Theme", "Visualiser", "Online lyrics", "Volume", "Bot data folder"];
+    pub const SETTINGS: [&'static str; 7] =
+        ["Theme", "Visualiser", "Online lyrics", "Volume", "Bot data folder", "Look up albums and genres", "Deleted albums and genres"];
 
     pub fn settings_value(&self, row: usize) -> String {
         match row {
@@ -1797,7 +1898,12 @@ impl App {
             1 => if self.spectrum_mirrored { "mirrored" } else { "bottom" }.into(),
             2 => if self.lyrics_online { "on (lrclib.net)" } else { "off (local files only)" }.into(),
             3 => format!("{}%", (self.volume * 100.0).round()),
-            _ => self.bot_data_dir.clone(),
+            4 => self.bot_data_dir.clone(),
+            5 => if self.look_up { "on (Apple's music catalogue)" } else { "off" }.into(),
+            _ => {
+                let names = catalog::deleted();
+                if names.is_empty() { "none".into() } else { names.join(", ") }
+            }
         }
     }
 
@@ -1825,6 +1931,28 @@ impl App {
                 self.volume_by(0.05 * dir as f32);
                 return;
             }
+            5 => self.look_up = !self.look_up,
+            _ => return,
+        }
+        self.save_config();
+    }
+
+    /// Puts a setting back to its default and saves it.
+    pub fn revert_setting(&mut self, row: usize) {
+        let default = crate::config::Config::default();
+        match row {
+            0 => {
+                (self.theme_mode, self.theme_preset) = (default.theme_mode, default.theme_preset);
+                crate::theme::reload_with_mode(&self.theme_mode, &self.theme_preset);
+            }
+            1 => self.spectrum_mirrored = default.spectrum_style != "bottom",
+            2 => self.lyrics_online = default.lyrics_online,
+            3 => {
+                self.volume_by(default.volume - self.volume);
+                return;
+            }
+            4 => self.bot_data_dir = default.bot_data_dir,
+            5 => self.look_up = default.look_up,
             _ => return,
         }
         self.save_config();
@@ -1842,7 +1970,13 @@ impl App {
         cfg.spectrum_style = if self.spectrum_mirrored { "mirrored" } else { "bottom" }.into();
         cfg.lyrics_online = self.lyrics_online;
         cfg.bot_data_dir = self.bot_data_dir.clone();
+        let names_change = cfg.look_up != self.look_up;
+        cfg.look_up = self.look_up;
         crate::config::set(cfg);
+        if names_change {
+            self.rename_songs();
+            self.look_up_albums();
+        }
     }
 
     // ── Phone ────────────────────────────────────────────────────────────────

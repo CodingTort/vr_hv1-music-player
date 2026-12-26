@@ -7,7 +7,8 @@ use iced::{Alignment, Center, ContentFit, Element, Fill, Length};
 
 use super::songs::thin;
 use super::{heading, icon_button, one_line, placeholder, quiet, scrim, text, El};
-use crate::app::{count, App, Dialog, Message, PlaylistDialog, Tag, TagEditor, YtSearch, DIALOG_ID, TAGS};
+use crate::app::{count, App, Dialog, Message, Page, PlaylistDialog, Tag, TagEditor, YtSearch, DIALOG_ID, TAGS};
+use crate::catalog::Kind;
 use crate::persist;
 use crate::ui::{icons, theme};
 
@@ -15,6 +16,7 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> El<'a> {
     let (width, content): (f32, El<'a>) = match dialog {
         Dialog::Playlist(d) => (420.0, playlist(app, d)),
         Dialog::Delete(paths) => (440.0, delete(app, paths)),
+        Dialog::DeleteGroup(page) => (500.0, delete_group(app, page)),
         Dialog::Tags(d) => (520.0, tags(d)),
         Dialog::Youtube(d) => (940.0, youtube(app, d)),
         Dialog::Shortcuts => (640.0, shortcuts()),
@@ -92,6 +94,27 @@ fn delete<'a>(app: &'a App, paths: &'a [std::path::PathBuf]) -> El<'a> {
     };
     let note = "The file goes to a backup for 3 days, then it is gone for good. If you add the song again before that, it comes back from the backup.";
     column![title(what), text(note).size(13.5).color(theme::subtext()), buttons(action("Delete", theme::danger, Some(Message::Delete)))].spacing(16).into()
+}
+
+/// An album or genre. Its songs stay, unless asked for.
+fn delete_group<'a>(app: &'a App, page: &'a Page) -> El<'a> {
+    let Some((kind, name)) = page.album_or_genre() else { return space().into() };
+    let what = if kind == Kind::Album { "album" } else { "genre" };
+    let songs = app.songs_of(page);
+    let one = songs.len() == 1;
+    let stay = if one { "Its song stays".to_string() } else { format!("Its {} songs stay", songs.len()) };
+    let note = format!("{stay} in your library, without {} {what}. You can bring it back in the settings, under Library.", if kind == Kind::Album { "an" } else { "a" });
+    let mut list = column(songs.iter().take(5).map(|s| one_line(s.title.clone(), 13.5).width(Fill).into())).spacing(5);
+    if songs.len() > 5 {
+        list = list.push(quiet(format!("and {} more", songs.len() - 5), 13.0));
+    }
+    let mut end = row![space().width(Fill), action("Cancel", theme::secondary, Some(Message::CloseDialog)), action("Delete", theme::danger, Some(Message::DeleteGroup(false)))].spacing(10);
+    if kind == Kind::Album {
+        let too = button(text(if one { "Delete its song too" } else { "Delete its songs too" }).size(13.5).color(theme::red())).padding([9, 12]).style(theme::ghost);
+        end = row![super::hint(too.on_press(Message::DeleteGroup(true)), "They are kept in a backup for 3 days"), end];
+    }
+    let list = container(list).padding([10, 14]).width(Fill).style(theme::fill(theme::tint(0.06), theme::small_radius()));
+    column![title(format!("Delete the {what} “{name}”?")), text(note).size(13.5).color(theme::subtext()), list, end.align_y(Center)].spacing(16).into()
 }
 
 // ── Details ───────────────────────────────────────────────────────────────────

@@ -21,20 +21,36 @@ pub struct SeekBar {
     clock: Arc<Clock>,
     /// The length from the file's tags, until the decoder knows better.
     duration: Duration,
-    /// Times to the left and right; without them the bar spans the width.
-    labels: bool,
-    on_video: bool,
+    place: Place,
+    opacity: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// A line of its own, with the times at its ends.
+    Line,
+    /// The same in white, over a picture whatever the theme.
+    Video,
+    /// The edge of the panel it lies on, round corners included: the one
+    /// towards the middle of the window.
+    Edge,
 }
 
 impl SeekBar {
-    pub fn new(clock: Arc<Clock>, duration: Duration, labels: bool) -> Self {
-        SeekBar { clock, duration, labels, on_video: false }
+    pub fn new(clock: Arc<Clock>, duration: Duration) -> Self {
+        SeekBar { clock, duration, place: Place::Line, opacity: 1.0 }
     }
 
-    /// White, for drawing over a picture whatever the theme.
-    pub fn on_video(mut self) -> Self {
-        self.on_video = true;
-        self
+    pub fn on_video(self) -> Self {
+        SeekBar { place: Place::Video, ..self }
+    }
+
+    pub fn along_edge(self) -> Self {
+        SeekBar { place: Place::Edge, ..self }
+    }
+
+    pub fn opacity(self, opacity: f32) -> Self {
+        SeekBar { opacity, ..self }
     }
 
     fn total(&self) -> Duration {
@@ -42,13 +58,59 @@ impl SeekBar {
         if own.is_zero() { self.duration } else { own }
     }
 
-    fn rail(&self, bounds: Rectangle) -> Rectangle {
-        if self.labels {
-            bounds.shrink([0.0, LABEL_W])
-        } else {
-            bounds
+    /// Where it can be grabbed.
+    fn rail(&self, bounds: Rectangle, window: &Rectangle) -> Rectangle {
+        match self.place {
+            Place::Edge => {
+                let y = if upper(bounds, window) { bounds.y - 5.0 } else { bounds.y + bounds.height - 11.0 };
+                Rectangle { y, height: 16.0, ..bounds }
+            }
+            _ => bounds.shrink([0.0, LABEL_W]),
         }
     }
+
+    /// The panel's own border, coloured as far as the song has played.
+    fn draw_edge(&self, renderer: &mut Renderer, bounds: Rectangle, done: f32, active: bool, viewport: &Rectangle) {
+        let upper = upper(bounds, viewport);
+        let radius = theme::corner_radius().min(bounds.height / 2.0);
+        let thick = if active { 5.0 } else { 3.0 };
+        let depth = radius.max(thick);
+        let y = if upper { bounds.y } else { bounds.y + bounds.height - depth };
+        for (part, color) in [(1.0, theme::tint(0.14)), (done, theme::accent())] {
+            let color = color.scale_alpha(self.opacity);
+            renderer.with_layer(Rectangle { y, width: bounds.width * part, height: depth, ..bounds }, |renderer| {
+                renderer.fill_quad(Quad { bounds, border: Border { color, width: thick, radius: radius.into() }, ..Quad::default() }, Color::TRANSPARENT);
+            });
+        }
+        if active {
+            let x = bounds.width * done;
+            let from_edge = edge_curve(x.min(bounds.width - x), radius, thick / 2.0);
+            let y = if upper { bounds.y + from_edge } else { bounds.y + bounds.height - from_edge };
+            renderer.with_layer(*viewport, |renderer| knob(renderer, Point::new(bounds.x + x, y), theme::text()));
+        }
+    }
+}
+
+fn upper(bounds: Rectangle, window: &Rectangle) -> bool {
+    bounds.center_y() > window.center_y()
+}
+
+/// How far below the edge a line `inset` inside a rounded corner lies, `x`
+/// from the panel's side.
+fn edge_curve(x: f32, radius: f32, inset: f32) -> f32 {
+    if x >= radius {
+        return inset;
+    }
+    let (r, side) = (radius - inset, radius - x);
+    radius - (r * r - side * side).max(0.0).sqrt()
+}
+
+fn knob(renderer: &mut Renderer, at: Point, color: Color) {
+    let r = 6.5;
+    renderer.fill_quad(
+        Quad { bounds: Rectangle { x: at.x - r, y: at.y - r, width: 2.0 * r, height: 2.0 * r }, border: Border { radius: r.into(), ..Border::default() }, ..Quad::default() },
+        color,
+    );
 }
 
 const LABEL_W: f32 = 48.0;
@@ -68,7 +130,7 @@ pub fn clock_text(d: Duration) -> String {
 /// How long until the bar looks different: it moved a pixel, or a second went by.
 fn until_change(position: Duration, total: Duration, width: f32) -> Duration {
     let second = Duration::from_micros(1_000_000 - position.subsec_micros() as u64);
-    let pixel = Duration::from_secs_f32((total.as_secs_f32() / width.max(1.0)).clamp(0.05, 1.0));
+    let pixel = Duration::from_secs_f32((total.as_secs_f32() / width.max(1.0)).clamp(0.2, 1.0));
     second.min(pixel)
 }
 
@@ -82,16 +144,18 @@ impl Widget<Message, Theme, Renderer> for SeekBar {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fixed(18.0))
+        let height = if self.place == Place::Edge { Length::Fill } else { Length::Fixed(18.0) };
+        Size::new(Length::Fill, height)
     }
 
     fn layout(&mut self, _tree: &mut Tree, _renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
-        layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(18.0), Size::ZERO))
+        let size = self.size();
+        layout::Node::new(limits.resolve(size.width, size.height, Size::ZERO))
     }
 
-    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _renderer: &Renderer, _clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, _viewport: &Rectangle) {
+    fn update(&mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, _renderer: &Renderer, _clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>, viewport: &Rectangle) {
         let state = tree.state.downcast_mut::<State>();
-        let rail = self.rail(layout.bounds());
+        let rail = self.rail(layout.bounds(), viewport);
         let total = self.total();
         let at = |p: Point| ((p.x - rail.x) / rail.width.max(1.0)).clamp(0.0, 1.0);
         match event {
@@ -130,7 +194,7 @@ impl Widget<Message, Theme, Renderer> for SeekBar {
     fn draw(&self, tree: &Tree, renderer: &mut Renderer, _theme: &Theme, _style: &renderer::Style, layout: Layout<'_>, _cursor: mouse::Cursor, viewport: &Rectangle) {
         let state = tree.state.downcast_ref::<State>();
         let bounds = layout.bounds();
-        let rail = self.rail(bounds);
+        let rail = self.rail(bounds, viewport);
         let total = self.total();
         let position = match state.drag {
             Some(f) => total.mul_f32(f),
@@ -138,6 +202,9 @@ impl Widget<Message, Theme, Renderer> for SeekBar {
         };
         let done = if total.is_zero() { 0.0 } else { (position.as_secs_f32() / total.as_secs_f32()).clamp(0.0, 1.0) };
         let active = state.hovered || state.drag.is_some();
+        if self.place == Place::Edge {
+            return self.draw_edge(renderer, bounds, done, active, viewport);
+        }
         let h = if active { 5.0 } else { 4.0 };
         let y = rail.center_y() - h / 2.0;
         let mut bar = |x: f32, w: f32, color: Color| {
@@ -147,10 +214,11 @@ impl Widget<Message, Theme, Renderer> for SeekBar {
                     border: Border { radius: (h / 2.0).into(), ..Border::default() },
                     ..Quad::default()
                 },
-                color,
+                color.scale_alpha(self.opacity),
             );
         };
-        let (rest, done_color, words) = match (self.on_video, active || !self.labels) {
+        let on_video = self.place == Place::Video;
+        let (rest, done_color, words) = match (on_video, active) {
             (true, _) => (theme::with_alpha(Color::WHITE, 0.32), Color::WHITE, theme::with_alpha(Color::WHITE, 0.85)),
             (false, true) => (theme::tint(0.18), theme::accent(), theme::subtext()),
             (false, false) => (theme::tint(0.18), theme::text(), theme::subtext()),
@@ -160,46 +228,36 @@ impl Widget<Message, Theme, Renderer> for SeekBar {
             bar(rail.x, rail.width * done, done_color);
         }
         if active {
-            let r = 6.5;
-            renderer.fill_quad(
-                Quad {
-                    bounds: Rectangle { x: rail.x + rail.width * done - r, y: rail.center_y() - r, width: 2.0 * r, height: 2.0 * r },
-                    border: Border { radius: r.into(), ..Border::default() },
-                    ..Quad::default()
+            knob(renderer, Point::new(rail.x + rail.width * done, rail.center_y()), if on_video { Color::WHITE } else { theme::text() });
+        }
+        let mut label = |content: String, x: f32, align_x| {
+            renderer.fill_text(
+                text::Text {
+                    content,
+                    bounds: bounds.size(),
+                    size: Pixels(12.0),
+                    line_height: text::LineHeight::default(),
+                    font: icons::ui(Weight::Normal),
+                    align_x,
+                    align_y: alignment::Vertical::Center,
+                    shaping: text::Shaping::Basic,
+                    wrapping: text::Wrapping::None,
                 },
-                if self.on_video { Color::WHITE } else { theme::text() },
+                Point::new(x, bounds.center_y()),
+                words.scale_alpha(self.opacity),
+                *viewport,
             );
-        }
-        if self.labels {
-            let mut label = |content: String, x: f32, align_x| {
-                renderer.fill_text(
-                    text::Text {
-                        content,
-                        bounds: bounds.size(),
-                        size: Pixels(12.0),
-                        line_height: text::LineHeight::default(),
-                        font: icons::ui(Weight::Normal),
-                        align_x,
-                        align_y: alignment::Vertical::Center,
-                        shaping: text::Shaping::Basic,
-                        wrapping: text::Wrapping::None,
-                    },
-                    Point::new(x, bounds.center_y()),
-                    words,
-                    *viewport,
-                );
-            };
-            label(clock_text(position), rail.x - 10.0, text::Alignment::Right);
-            // A stream or a file that doesn't say how long it is.
-            let end = if total.is_zero() && !position.is_zero() { "--:--".into() } else { clock_text(total) };
-            label(end, rail.x + rail.width + 10.0, text::Alignment::Left);
-        }
+        };
+        label(clock_text(position), rail.x - 10.0, text::Alignment::Right);
+        // A stream or a file that doesn't say how long it is.
+        let end = if total.is_zero() && !position.is_zero() { "--:--".into() } else { clock_text(total) };
+        label(end, rail.x + rail.width + 10.0, text::Alignment::Left);
     }
 
-    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, _viewport: &Rectangle, _renderer: &Renderer) -> mouse::Interaction {
+    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, _renderer: &Renderer) -> mouse::Interaction {
         if tree.state.downcast_ref::<State>().drag.is_some() {
             mouse::Interaction::Grabbing
-        } else if cursor.is_over(self.rail(layout.bounds())) {
+        } else if cursor.is_over(self.rail(layout.bounds(), viewport)) {
             mouse::Interaction::Pointer
         } else {
             mouse::Interaction::None
@@ -224,6 +282,18 @@ mod tests {
         assert!((d.as_secs_f32() - 1.0 / 3.0).abs() < 0.01);
         // The next second comes first.
         assert_eq!(until_change(Duration::from_millis(10_900), Duration::from_secs(200), 600.0), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn the_line_along_the_edge_follows_the_corner() {
+        // Along the straight part it lies on the edge, whatever the corner.
+        assert_eq!(edge_curve(300.0, 22.0, 1.5), 1.5);
+        assert_eq!(edge_curve(0.0, 0.0, 1.5), 1.5);
+        // In the corner it comes up from the side without a jump.
+        let curve: Vec<f32> = (0..=22).map(|x| edge_curve(x as f32, 22.0, 1.5)).collect();
+        assert_eq!((curve[0], curve[22]), (22.0, 1.5));
+        assert!(curve.windows(2).all(|w| w[1] <= w[0]));
+        assert!((edge_curve(21.9, 22.0, 1.5) - 1.5).abs() < 0.01);
     }
 
     #[test]

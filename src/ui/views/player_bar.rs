@@ -11,31 +11,40 @@ use crate::ui::widgets::{Bars, SeekBar};
 
 pub fn view(app: &App) -> El<'_> {
     let width = app.window.width;
-    let edge = app.cfg.progress_style == "edge";
-    let height = if edge { 72.0 } else { 88.0 };
+    // Between under the buttons (0) and along the edge (1), one fades into the other.
+    let edge = app.glide.now.edge;
+    let now_playing = app.glide.now.now_playing;
+    let height = app.glide.now.bar_height();
     let duration = app.current.as_ref().map(|s| s.track.duration).unwrap_or_default();
-    let seek = |labels| SeekBar::new(app.clock.clone(), duration, labels);
+    let seek = || SeekBar::new(app.clock.clone(), duration);
 
     let side = Length::FillPortion(3);
-    let middle: El<'_> = if edge {
-        column![controls(app, false)].align_x(Center).width(Length::FillPortion(4)).into()
+    let under: El<'_> = if edge < 1.0 {
+        container(seek().opacity(1.0 - edge)).padding(iced::Padding::ZERO.top(4)).height(22.0 * (1.0 - edge)).into()
     } else {
-        column![controls(app, false), seek(true)].spacing(4).align_x(Center).width(Length::FillPortion(4)).into()
+        none()
     };
+    let middle = column![controls(app, false), under].align_x(Center).width(Length::FillPortion(4));
     let bar = row![container(song(app)).width(side), middle, container(extras(app, width > 1000.0)).width(side).align_x(Alignment::End)]
         .spacing(16)
         .padding([0, 14])
         .height(Fill)
         .align_y(Center);
 
-    // The visualiser moves softly behind the controls.
-    let bars: El<'_> = if app.cfg.visualizer_in_bar && !app.now_open && app.current.is_some() {
-        container(Bars::new(app.live.clone(), app.clock.clone(), false, height - 12.0).opacity(0.2)).padding(iced::Padding::from([0.0, theme::corner_radius()]).top(12)).into()
+    // The visualiser moves softly behind the controls. (Now Playing has its own.)
+    let bars: El<'_> = if app.cfg.visualizer_in_bar && now_playing < 1.0 && app.current.is_some() {
+        let mirrored = app.cfg.spectrum_style == "mirrored";
+        let bars = Bars::new(app.live.clone(), app.clock.clone(), mirrored, height - 12.0).opacity(0.25 * (1.0 - now_playing));
+        // Up from the bottom edge, or around the middle.
+        let top = if mirrored { 6 } else { 12 };
+        container(bars).padding(iced::Padding::from([0.0, theme::corner_radius()]).top(top)).into()
     } else {
         none()
     };
-    let edge_bar: El<'_> = if edge { container(seek(false)).padding([0, 12]).height(Fill).align_y(Alignment::Start).into() } else { none() };
-    container(stack![bars, bar, edge_bar].width(Fill).height(Fill)).height(height).width(Fill).clip(true).style(theme::panel(app.glass())).into()
+    let panel = container(stack![bars, bar].width(Fill).height(Fill)).height(height).width(Fill).clip(true).style(theme::panel(app.glass()));
+    // Over the panel: its handle sticks out.
+    let line = if edge > 0.0 { seek().along_edge().opacity(edge).into() } else { none() };
+    stack![panel, line].into()
 }
 
 /// Cover, title and artist, and the like button.

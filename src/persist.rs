@@ -53,7 +53,7 @@ impl TableColumn {
     }
 }
 
-fn default_columns() -> Vec<TableColumn> {
+pub fn default_columns() -> Vec<TableColumn> {
     vec![
         TableColumn::TrackNumber,
         TableColumn::Title,
@@ -76,6 +76,20 @@ pub struct Db {
     pub recently_played: Vec<(PathBuf, String)>,
     #[serde(default)]
     pub hidden_artists_albums: Vec<(String, bool)>,
+    /// Songs keep these names in their files, but aren't shown with them.
+    #[serde(default)]
+    pub deleted_albums: Vec<String>,
+    #[serde(default)]
+    pub deleted_genres: Vec<String>,
+    /// Songs whose album or genre the listener typed in.
+    #[serde(default)]
+    pub own_albums: HashSet<PathBuf>,
+    #[serde(default)]
+    pub own_genres: HashSet<PathBuf>,
+    /// Artists the listener wants shown with a song's cover rather than their
+    /// own picture (in lowercase).
+    #[serde(default)]
+    pub covers_for_artists: HashSet<String>,
     #[serde(default = "default_columns")]
     pub table_columns: Vec<TableColumn>,
     /// The order chosen for each page (true: ascending).
@@ -96,6 +110,11 @@ impl Default for Db {
             playlists: HashMap::new(),
             recently_played: Vec::new(),
             hidden_artists_albums: Vec::new(),
+            deleted_albums: Vec::new(),
+            deleted_genres: Vec::new(),
+            own_albums: HashSet::new(),
+            own_genres: HashSet::new(),
+            covers_for_artists: HashSet::new(),
             table_columns: default_columns(),
             sorts: HashMap::new(),
             group_by_album: false,
@@ -314,6 +333,8 @@ pub fn forget(paths: &[PathBuf]) {
         }
         db.recently_played.retain(|(p, _)| !set.contains(p));
         db.lyrics_offsets.retain(|p, _| !set.contains(p));
+        db.own_albums.retain(|p| !set.contains(p));
+        db.own_genres.retain(|p| !set.contains(p));
     });
 }
 

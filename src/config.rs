@@ -40,6 +40,8 @@ pub struct Config {
     pub background_image: String, // empty = none
     // Lyrics: look up lyrics on lrclib.net when none are found locally
     pub lyrics_online: bool,
+    // Look online for albums, genres and artists' pictures
+    pub look_up: bool,
     // Spectrum bars: "mirrored" (above and below a centre line) | "bottom"
     pub spectrum_style: String,
     // Album cover size in the player panel, in pixels (focus layout: 1.4×)
@@ -119,6 +121,7 @@ impl Default for Config {
             background_gradient_angle: 135.0,
             background_image: String::new(),
             lyrics_online: true,
+            look_up: true,
             spectrum_style: "mirrored".into(),
             cover_size: 240.0,
             phone_port: 8337,

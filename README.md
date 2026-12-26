@@ -71,15 +71,16 @@ Japanese music.
 ![The video page with its quality menu](docs/screenshots/video.jpg)
 
 **Look and feel**
-- A Home page with what you listened to, artists and albums as pages with covers, a queue, and a Now Playing page
-  with a big cover, the lyrics and a visualiser.
+- A Home page with what you listened to, artists with the picture they chose for their own channel, albums with
+  their real covers, a queue, and a Now Playing page with a big cover, the lyrics and a visualiser that moves with
+  what you hear.
 - **Make it yours**, live, without restarting: 16 themes (3 of them light) or your [Omarchy](https://omarchy.org)
   theme, any accent colour or the cover's own, a background from the playing cover, a picture, a colour or a
   gradient, see-through panels, round or square corners, font, size of everything, compact lists, the sidebar
   as icons or hidden, the player bar on top or at the bottom, the lyrics left or right, and which rows the
-  Home page has.
-- **Light**: 1–2% of one processor core while playing, 3% with the visualiser and lyrics running, and about
-  165 MB of memory (measured on a recent laptop).
+  Home page has. Everything glides to its new place, and each group of settings can **go back to its default**.
+- **Light**: 1–2% of one processor core while playing, 5% with the visualiser and lyrics running, and about
+  205 MB of memory (measured on a recent laptop).
 
 ![Four looks: light, icons only with a gradient, compact with the player on top, and the Now Playing page](docs/screenshots/looks.jpg)
 
@@ -92,6 +93,8 @@ Japanese music.
 - **Discord bot playlists**: send a playlist to YoutubeMusicDiscordBot's queue and bring the bot's queue back
   as a playlist, through the bot's `data/playlist_cache.json`.
 - Plays MP3, FLAC, OGG, Opus, WAV, AAC, M4A, AIFF and more. Browse by artist, album or genre.
+- **Albums and genres, also for songs from YouTube**, which come without them: they are looked up in Apple's public
+  music catalogue. What you type in yourself counts more, and albums and genres that you don't want can be deleted.
 - Liked songs, play counts, Recently Played and Most Played lists, multi-select and a tag editor.
 - **Deleting songs** (`Delete` or right-click → **Delete…**; `X` in the terminal client) moves the
   file and its `.lrc` into a 3-day backup dump (`~/.local/share/lavanda/deleted/`) instead of erasing it.
@@ -156,11 +159,12 @@ Everything below is optional. When a tool is missing, the app keeps working with
 
 | Feature | Needs | Arch | Debian / Ubuntu | Fedora |
 |---|---|---|---|---|
-| YouTube search and download, videos | `yt-dlp`, `ffmpeg` | `yt-dlp ffmpeg` | `yt-dlp ffmpeg` (or yt-dlp's [official release](https://github.com/yt-dlp/yt-dlp#installation), which stays current) | `yt-dlp ffmpeg` (RPM Fusion) |
-| Online lyrics, translation, thumbnails, language downloads | `curl` | `curl` | `curl` | `curl` |
+| YouTube search and download, videos, artists' pictures | `yt-dlp`, `ffmpeg` | `yt-dlp ffmpeg` | `yt-dlp ffmpeg` (or yt-dlp's [official release](https://github.com/yt-dlp/yt-dlp#installation), which stays current) | `yt-dlp ffmpeg` (RPM Fusion) |
+| Online lyrics, translation, thumbnails, language downloads, albums and genres | `curl` | `curl` | `curl` | `curl` |
 | Romaji and furigana | `kakasi` | `kakasi` | `kakasi` | `kakasi` |
 | Pronunciation of Russian, Ukrainian, Greek and similar | `icu` (`uconv`) | `icu` | `icu-devtools` | `libicu` (provides `uconv`) |
 | Accurate Japanese readings (recommended alongside kakasi) | `mecab` with the IPAdic dictionary | AUR: `mecab-git mecab-ipadic` | `mecab mecab-ipadic-utf8` | `mecab mecab-ipadic` |
+| Lyrics, videos and the visualiser in time with slow outputs, such as Bluetooth | `pactl`, `pw-dump` (PipeWire) | `libpulse pipewire` | `pulseaudio-utils pipewire-bin` | `pulseaudio-utils pipewire-utils` |
 | Track-change notifications | `notify-send` | `libnotify` | `libnotify-bin` | `libnotify` |
 | File dialogs (background picture, playlist import/export) | an XDG desktop portal | `xdg-desktop-portal-gtk` (or `-hyprland`, `-kde`) | `xdg-desktop-portal-gtk` | `xdg-desktop-portal-gtk` |
 | Tray icon | a StatusNotifierItem tray (Waybar `tray`, KDE, GNOME with AppIndicator) | — | — | — |
@@ -212,8 +216,18 @@ Other useful targets: `make` (build only), `make test` (run the test suite), `ma
 ## Using it
 
 **Your library.** Put music in `~/Music` (or set `music_dir`). It is scanned at start-up; press `F5` after
-adding files. Browse by Artists, Albums or Genres in the sidebar. Covers come from the file's embedded art,
+adding files. Browse by Artists, Albums or Genres in the sidebar. A song's cover comes from the file's embedded art,
 or from `cover.jpg` / `folder.jpg` next to it.
+
+**Albums and genres.** Songs from YouTube, and others whose file names no album or genre, are looked up in Apple's
+music catalogue. Your files don't change. If something is wrong, right-click the song and choose **Edit details**
+(`e`): what you type in stays, also if you empty a field. To delete an album or genre, right-click it and choose
+**Delete…** (`X` in the terminal client). Its songs stay in your library; for an album, a second button deletes them
+too, with the 3-day backup. **Settings › Library & playback** brings deleted albums and genres back, and has the
+switch that turns the look-up off.
+
+**Artists' pictures** are those of their YouTube channels; an artist without one is shown with a song's cover. If a
+picture is somebody else's, or you prefer a cover, right-click the artist and choose **Show a song's cover instead**.
 
 **Lyrics.** Press `k` or click the lyrics button. To use your own lyrics, save a `.lrc` file with
 the same name as the song next to it. If the lyrics are early or late, right-click the line that is being
@@ -230,8 +244,12 @@ used, which sometimes misreads conjugated verbs and set phrases.
 
 **Videos.** Press `v`, or switch between **Song** and **Video** on the Now Playing page. The quality menu is at
 the top right; on **Auto** the picture fits the size it is shown in. Songs downloaded from YouTube know their
-video; for other files there is none. If the picture runs ahead of the sound, as with some Bluetooth headphones,
-hold it back in **Settings › Video**.
+video; for other files there is none. The picture waits for the sound as long as PipeWire says your output takes. If
+it still runs ahead, as with some Bluetooth headphones, hold it back in **Settings › Video**.
+
+**Settings.** Changes show at once. Each group has a **Revert to default**, and pages with several groups one for the
+whole page; **Undo** is there until you change something else or leave the page. In the terminal client's settings,
+`r` reverts the selected line. Your music folder is never changed by it.
 
 **Queue.** `u` shows what plays next: click a song to jump to it, or take it out with ×. Right-click a song
 anywhere for **Play next** and **Add to queue**.
@@ -302,7 +320,7 @@ with 24-bit colour, including SSH apps on phones, and adapts to the size of the 
 | `s` / `r` | shuffle / repeat this song | | `S` | sync the selected lyric line to now |
 | `Enter` | play / open artist, album… | | `c` / `a` / `d` | new playlist / add / remove song |
 | `Esc` / `⌫` | back, clear search | | `R` / `D` | rename / delete playlist |
-| `X` | delete song (3-day backup dump) | | | |
+| `X` | delete song (3-day backup dump), album or genre | | | |
 | `/` | search | | `x` / `i` | export / import playlist (CSV) |
 | `b` / `I` | send playlist to / get queue from Discord bot | | | |
 | `Tab`, `1` `2` `3` | switch pane | | `y` | YouTube search and download |
@@ -382,13 +400,14 @@ background_image = ""
 sidebar = "full"                 # "full", "icons" or "hidden"
 player_position = "bottom"       # or "top"
 panel_side = "right"             # side of the lyrics: "right" or "left"
-progress_style = "center"        # or "edge": along the top of the player bar
+progress_style = "center"        # or "edge": along the edge of the player bar
 home_sections = ["recent", "most_played", "liked", "artists", "albums"]
 cover_size = 240.0               # on the Now Playing page, 160–640 px
 show_visualizer = true
 visualizer_in_bar = false        # also behind the player bar's buttons
 spectrum_style = "mirrored"      # "mirrored" or "bottom"
 clean_titles = true              # "Song" by "Artist" instead of a YouTube title and channel name
+look_up = true                   # look up albums, genres and artists' pictures online
 notifications = true
 
 # Lyrics
@@ -424,8 +443,9 @@ bot_data_dir = "~/src/YoutubeMusicDiscordBot/data"
 |---|---|
 | settings | `~/.config/lavanda/config.toml` |
 | volume, window and panel sizes | `~/.config/lavanda/state.toml` |
-| playlists, likes, play counts, lyric offsets | `~/.config/lavanda/db.json` |
+| playlists, likes, play counts, lyric offsets, deleted albums and genres | `~/.config/lavanda/db.json` |
 | downloaded lyrics and translations | `~/.cache/lavanda/lyrics/` |
+| albums and genres that were looked up; pictures of artists and albums | `~/.cache/lavanda/albums.json`, `~/.cache/lavanda/pictures/` |
 | reading dictionaries and fonts for the languages of your songs | `~/.local/share/lavanda/languages/` |
 | the phone player's secret key (delete it to make a new one) | `~/.config/lavanda/phone-key` |
 | terminal client log; songs converted for the phone | `~/.cache/lavanda/tui.log`, `~/.cache/lavanda/phone/` |
@@ -463,6 +483,8 @@ The player works fully offline. It only goes online for these:
 |---|---|---|
 | Lyrics lookup (turn off with `lyrics_online = false`) | the playing song's title, artist and length | lrclib.net |
 | Captions, when no lyrics are found there | the song's video ID | YouTube, via yt-dlp |
+| Albums, genres and album covers (turn off with `look_up = false`) | the title and artist of songs from YouTube, and of others whose file has no album or genre | Apple's music catalogue (itunes.apple.com and its picture server) |
+| Pictures of artists (the same switch) | the artist's name | YouTube, via yt-dlp and curl |
 | Translation, while its switch is on | the lyrics you open | Google Translate |
 | Pronunciation of Arabic, Persian, Urdu, Hebrew, Yiddish, Amharic and the languages of India, while its switch is on | the lyrics you open | Google Translate |
 | Watching a song's video | the video ID | YouTube, via yt-dlp and ffmpeg |
@@ -484,6 +506,8 @@ computer itself and its Tailscale address, and only to links that carry its secr
 - Translations are made by a machine, line by line: good for the gist, not for the poetry. Google may refuse
   them for a while after very many requests.
 - Videos need an internet connection fast enough for the chosen quality, and only songs from YouTube have one.
+- Songs that aren't in Apple's music catalogue get no album by themselves, and only the genre their artist usually
+  makes. The catalogue takes about 20 questions a minute, so a large library fills up over minutes to hours.
 - There is no pronunciation line for Thai, Khmer, Lao and Burmese.
 - The prebuilt release needs glibc 2.44 or newer (current Arch-based systems; 2.43 for the terminal client alone);
   elsewhere, build from source.
@@ -503,18 +527,21 @@ src/
 ├── lyrics.rs               lyrics lookup, LRC parsing, romaji, furigana (MeCab / kakasi)
 ├── lang.rs                 telling languages apart, pinyin, other scripts, translation, downloads
 ├── video.rs, clock.rs      music videos in step with the sound
+├── catalog.rs              albums and genres: looked up, typed in or deleted
+├── pictures.rs             pictures of artists and albums
 ├── youtube.rs              yt-dlp search and download
 ├── playlist_io.rs, bot_exchange.rs   playlist files, the Discord bot's queue
 ├── deleted.rs              the 3-day backup of deleted songs
 ├── tray.rs                 system tray icon (StatusNotifierItem + dbusmenu)
 ├── cover.rs                album covers squared without cropping (shared)
-├── config.rs, state.rs, persist.rs, locale.rs
+├── config.rs, defaults.rs, state.rs, persist.rs, locale.rs
 ├── audio/                  decoding and output, spectrum analysis, MPRIS
 ├── library/                library scanner, track model
 └── ui/
     ├── theme.rs, icons.rs  colours and styles, fonts and icons
+    ├── glide.rs            the window's layout, and how it glides from one to another
     ├── views/              sidebar, song lists, Home, Now Playing, panel, settings, dialogs, menus
-    └── widgets/            lyrics, visualiser, seek bar, video, one-line text
+    └── widgets/            lyrics, visualiser, seek bar, video, one-line text, the window's parts
 src/tui/                    the terminal client (a second program sharing the modules above)
 ├── main.rs, app.rs         startup, state and behaviour
 ├── view.rs, input.rs, art.rs   drawing, keys and mouse, album art in the terminal
@@ -531,7 +558,8 @@ the [changelog](CHANGELOG.md).
 
 - Based on [**lavanda**](https://github.com/sheep-farm/lavanda) by Flavio de Vasconcellos (MIT).
 - Icon: [**Tux**](https://commons.wikimedia.org/wiki/File:Tux.svg) by Larry Ewing (lewing@isc.tamu.edu), created with The GIMP.
-- Lyrics from [**LRCLIB**](https://lrclib.net), a free and open lyrics database.
+- Lyrics from [**LRCLIB**](https://lrclib.net), a free and open lyrics database. Albums, genres and album covers from
+  Apple's [**iTunes Search API**](https://developer.apple.com/library/archive/documentation/AudioVideo/Conceptual/iTuneSearchAPI/index.html).
 - Japanese readings by [**MeCab**](https://taku910.github.io/mecab/) and [**KAKASI**](http://kakasi.namazu.org/); Chinese ones
   from [**phrase-pinyin-data**](https://github.com/mozillazg/phrase-pinyin-data) and [**pinyin-data**](https://github.com/mozillazg/pinyin-data) (MIT) and [**OpenCC**](https://github.com/BYVoid/OpenCC) (Apache 2.0).
 - Downloads and videos by [**yt-dlp**](https://github.com/yt-dlp/yt-dlp) and [**FFmpeg**](https://ffmpeg.org).

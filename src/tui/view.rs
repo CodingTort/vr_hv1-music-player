@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{fmt_time, App, Items, Modal, Output, Pane, Video, TAG_FIELDS};
+use crate::app::{fmt_time, App, Group, Items, Modal, Output, Pane, Video, TAG_FIELDS};
 use crate::audio::PlaybackState;
 use crate::lyrics::{LyricLine, Lyrics, Ruby};
 
@@ -225,7 +225,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, p: Pal) {
         Some(Modal::YouTube(d)) if d.list_title.is_some() => vec![("enter", "download"), ("A", "download all"), ("/", "new search"), ("esc", "close")],
         Some(Modal::YouTube(_)) => vec![("enter", "download"), ("/", "new search"), ("esc", "close")],
         Some(Modal::Tags(_)) => vec![("↑↓", "field"), ("enter", "save"), ("esc", "cancel")],
-        Some(Modal::Settings(_)) => vec![("↑↓", "setting"), ("←→", "change"), ("esc", "close")],
+        Some(Modal::ConfirmDeleteGroup(Group::Album, _)) => vec![("enter", "delete"), ("s", "delete its songs too"), ("esc", "cancel")],
+        Some(Modal::Settings(s)) if s.cursor == 6 => vec![("↑↓", "setting"), ("enter", "bring them back"), ("esc", "close")],
+        Some(Modal::Settings(_)) => vec![("↑↓", "setting"), ("←→", "change"), ("r", "revert to default"), ("esc", "close")],
         Some(Modal::AddToPlaylist { .. }) => vec![("enter", "add"), ("esc", "cancel")],
         Some(_) => vec![("enter", "ok"), ("esc", "close")],
         None if app.searching => vec![("type", "to filter"), ("enter", "done"), ("esc", "clear")],
@@ -356,6 +358,9 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
     let count = app.items.len();
     let mut title = vec![Span::styled(format!(" {} ", app.list_title()), Style::default().fg(p.text).add_modifier(Modifier::BOLD))];
     title.push(Span::styled(format!("{count} "), Style::default().fg(p.dim)));
+    if app.looking_up && matches!(app.items, Items::Groups(Group::Album | Group::Genre, _)) {
+        title.push(Span::styled("· looking for more… ", Style::default().fg(p.dim)));
+    }
     let block = pane_block(Line::from(title), focused, p);
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -667,6 +672,19 @@ fn draw_now_info(f: &mut Frame, app: &mut App, area: Rect, p: Pal, big: bool) {
 
 const EIGHTHS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
+/// The character for a cell with a bar from `top` to `bottom`, in eighths
+/// from the cell's upper edge, and whether its colours are swapped: there are
+/// characters for cells filled from below, none for those filled from above.
+fn bar_cell(top: i32, bottom: i32) -> (&'static str, bool) {
+    match (top.max(0), bottom.min(8)) {
+        (a, b) if b <= a => (" ", false),
+        (a, 8) => (EIGHTHS[8 - a as usize], false),
+        (0, b) => (EIGHTHS[8 - b as usize], true),
+        // Inside the cell: a bar at rest in the middle.
+        _ => ("━", false),
+    }
+}
+
 fn draw_spectrum(f: &mut Frame, app: &App, area: Rect, p: Pal) {
     if app.output == Output::Phone {
         note(f, area, "Playing on your phone", "", p);
@@ -676,30 +694,25 @@ fn draw_spectrum(f: &mut Frame, app: &App, area: Rect, p: Pal) {
     if cols == 0 || h == 0 {
         return;
     }
-    let bins = &app.spectrum;
-    // One bar per two columns, sampled across the bins.
-    let bars = cols.div_ceil(2);
-    let heights: Vec<usize> = (0..bars).map(|b| (bins[b * bins.len() / bars].clamp(0.0, 1.0) * (h * 8) as f32).round() as usize).collect();
+    // One bar per two columns, measured in eighths of a cell.
+    let full = (h * 8) as i32;
+    let bars: Vec<(i32, i32)> = crate::audio::spectrum::arrange(&app.spectrum, cols.div_ceil(2), app.spectrum_mirrored)
+        .into_iter()
+        .map(|level| {
+            let half = (level * full as f32 / 2.0).round() as i32;
+            if app.spectrum_mirrored { (full / 2 - half, full / 2 + half) } else { (full - 2 * half, full) }
+        })
+        .collect();
+    let normal = Style::default().fg(p.accent);
     let mut lines = Vec::with_capacity(h);
-    for row in 0..h {
-        let mut s = String::with_capacity(cols * 3);
-        for (b, &eighths) in heights.iter().enumerate() {
-            let cell = if app.spectrum_mirrored {
-                // Grows from the middle out, both ways, in whole cells.
-                let cells = ((eighths as f32 / 8.0).round() as usize).min(h);
-                let top = (h - cells) / 2;
-                if row >= top && row < top + cells { "█" } else { " " }
-            } else {
-                let from_bottom = h - 1 - row;
-                let level = eighths.saturating_sub(from_bottom * 8).min(8);
-                EIGHTHS[level]
-            };
-            s.push_str(cell);
-            if b * 2 + 1 < cols {
-                s.push(' ');
-            }
+    for row in 0..h as i32 {
+        let mut cells = Vec::with_capacity(cols);
+        for (top, bottom) in &bars {
+            let (cell, swapped) = bar_cell(top - row * 8, bottom - row * 8);
+            cells.push(Span::styled(cell, if swapped { normal.add_modifier(Modifier::REVERSED) } else { normal }));
+            cells.push(Span::raw(" "));
         }
-        lines.push(Line::from(Span::styled(s, Style::default().fg(p.accent))));
+        lines.push(Line::from(cells));
     }
     f.render_widget(Paragraph::new(lines), area);
 }
@@ -842,7 +855,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 ("a", "add song to playlist"),
                 ("d", "remove song from playlist"),
                 ("R  D", "rename / delete playlist"),
-                ("X", "delete song (backup dump, 3 days)"),
+                ("X", "delete song, album or genre"),
                 ("x  i", "export / import playlist (CSV)"),
                 ("b  I", "playlist to / queue from the Discord bot"),
                 ("y", "search & download from YouTube"),
@@ -853,7 +866,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 ("F5", "rescan library"),
                 ("q", "quit"),
             ];
-            let r = centered(area, 50, keys.len() as u16 + 3);
+            let r = centered(area, 52, keys.len() as u16 + 3);
             let inner = dialog(f, r, "Keys", p);
             let lines: Vec<Line> = keys
                 .iter()
@@ -892,6 +905,19 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 Line::from(Span::styled(fit("Kept 3 days; adding back restores it, no re-download.", w), Style::default().fg(p.dim))),
                 Line::from(Span::styled("y / n", Style::default().fg(p.dim))),
             ];
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        Modal::ConfirmDeleteGroup(group, name) => {
+            let (what, keys) = if *group == Group::Album { ("album", "y / n, or s: delete its songs too (kept for 3 days)") } else { ("genre", "y / n") };
+            let n = app.songs_of(*group, name).len();
+            let stay = if n == 1 { "Its song stays".to_string() } else { format!("Its {n} songs stay") };
+            let w = (area.width.min(72) as usize).saturating_sub(4);
+            let mut lines: Vec<Line> = Vec::new();
+            for (text, colour) in [(format!("Delete “{name}”?"), p.text), (format!("{stay} in your library. The settings can bring it back."), p.dim), (keys.into(), p.dim)] {
+                lines.extend(wrap(&text, w).into_iter().map(|part| Line::from(Span::styled(part, Style::default().fg(colour)))));
+            }
+            let r = centered(area, 72, lines.len() as u16 + 2);
+            let inner = dialog(f, r, &format!("Delete {what}"), p);
             f.render_widget(Paragraph::new(lines), inner);
         }
         Modal::AddToPlaylist { cursor, .. } => {
@@ -1002,7 +1028,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 .enumerate()
                 .map(|(i, label)| {
                     let style = if i == st.cursor { sel } else { Style::default().fg(p.text) };
-                    let value = if i == 4 {
+                    let value = if i == 4 || i == 6 {
                         fit(&app.settings_value(i), w / 2)
                     } else {
                         format!("‹ {} ›", app.settings_value(i))
@@ -1122,6 +1148,18 @@ mod tests {
 
     fn ruby(text: &str, reading: Option<&str>) -> Ruby {
         Ruby { text: text.into(), reading: reading.map(Into::into) }
+    }
+
+    #[test]
+    fn bars_end_within_a_cell_at_the_top_and_the_bottom() {
+        // Three rows, a bar of 14 eighths around the middle.
+        let rows: Vec<_> = (0..3).map(|row| bar_cell(5 - row * 8, 19 - row * 8)).collect();
+        assert_eq!(rows, [("▃", false), ("█", false), ("▅", true)]);
+        // Up from the bottom, and nothing.
+        assert_eq!([bar_cell(20, 24), bar_cell(12, 16), bar_cell(4, 8)], [(" ", false), (" ", false), ("▄", false)]);
+        assert_eq!(bar_cell(4, 4), (" ", false));
+        // At rest in the middle of a cell.
+        assert_eq!(bar_cell(3, 5), ("━", false));
     }
 
     #[test]

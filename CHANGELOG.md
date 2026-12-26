@@ -4,6 +4,37 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Artists with their own picture**: the one they chose for their YouTube channel, instead of a song's cover.
+  Right-click an artist to switch between the two. Albums get their real covers.
+- **Albums and genres are found by themselves** for songs from YouTube, and for others whose file names none, in
+  Apple's public music catalogue. That replaces wrong ones such as a song's own title as its album, or the genre
+  "Music". Your files aren't changed, and what you type in yourself always counts more. A switch in the settings
+  turns it off, together with the pictures (`look_up`).
+- **Delete albums and genres** (right-click → **Delete…**; terminal: `X`). Their songs stay in the library; for an
+  album, a second button deletes them too, with the 3-day backup. The settings bring deleted ones back.
+- **Revert to default** in the settings, for each group and for a whole page, with **Undo**. Terminal: `r` on a
+  setting.
+
+### Changed
+
+- **Layouts glide** instead of jumping: the sidebar, the lyrics, the side they are on, the player bar, the
+  progress line, the size of the cards, and opening and closing the Now Playing page.
+- **The visualiser shows what you hear**: it now keeps time with the sound that leaves the speakers, taking the
+  delay of the output (such as Bluetooth headphones) into account, and is drawn 60 times a second instead of 30. With
+  the lyrics beside it, that takes 5% of a processor core instead of 3.5%.
+- **Lyrics and videos wait for the sound** in the same way, so on slow outputs such as Bluetooth headphones they no
+  longer run ahead. If you corrected a song's lyrics by hand because of that, check it again.
+- `Ctrl+F` and `/` also work on the Now Playing page: they take you back to the library.
+
+### Fixed
+
+- The progress line along the player bar's edge follows its round corners.
+- A song list stays where it was when you come back from the Now Playing page, and search results start at the top.
+
 ## [2.0.0] - 2026-12-26
 
 ### Added

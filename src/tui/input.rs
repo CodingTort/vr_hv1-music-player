@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
-use crate::app::{App, Input, Items, Modal, Nav, Pane, PlaylistPrompt, Settings, TAG_FIELDS};
+use crate::app::{App, Group, Input, Items, Modal, Nav, Pane, PlaylistPrompt, Settings, TAG_FIELDS};
 use crate::lyrics::Want;
 
 pub fn on_key(app: &mut App, key: KeyEvent) {
@@ -76,7 +76,12 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
                 let track = &app.tracks[i];
                 app.modal = Some(Modal::ConfirmDeleteSongs(vec![(track.path.clone(), track.title.clone())]));
             }
-            None => app.info("Select a song to delete"),
+            None => match &app.items {
+                Items::Groups(g @ (Group::Album | Group::Genre), all) if all.get(app.cursor).is_some_and(|(name, _)| !name.is_empty()) => {
+                    app.modal = Some(Modal::ConfirmDeleteGroup(*g, all[app.cursor].0.clone()));
+                }
+                _ => app.info("Select a song, album or genre to delete"),
+            },
         },
         KeyCode::Char('D') => match target_playlist(app) {
             Some(name) => app.modal = Some(Modal::ConfirmDelete(name)),
@@ -293,6 +298,15 @@ fn modal_key(app: &mut App, key: KeyEvent) {
                 _ => app.modal = None,
             }
         }
+        Modal::ConfirmDeleteGroup(group, name) => {
+            let (group, name) = (*group, name.clone());
+            app.modal = None;
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => app.delete_group(group, &name, false),
+                KeyCode::Char('s') if group == Group::Album => app.delete_group(group, &name, true),
+                _ => {}
+            }
+        }
         Modal::AddToPlaylist { path, cursor } => {
             let n = app_playlists_len(&app.nav) + 1;
             match key.code {
@@ -361,6 +375,8 @@ fn modal_key(app: &mut App, key: KeyEvent) {
                         PlaylistPrompt::BotDir,
                     );
                 }
+                KeyCode::Enter | KeyCode::Char(' ') if row == 6 => app.bring_back_deleted(),
+                KeyCode::Char('r') => app.revert_setting(row),
                 KeyCode::Left => app.change_setting(row, -1),
                 KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => app.change_setting(row, 1),
                 _ => {}

@@ -1093,7 +1093,7 @@ fn alias_title(body: &str) -> Option<(String, String)> {
 
 /// Contents of `(…)` / `（…）` / `[…]` / `［…］` groups, for titles that carry
 /// a translation in brackets: "캐치 캐치 (Catch Catch)" → "Catch Catch".
-fn bracket_contents(text: &str) -> Vec<String> {
+pub fn bracket_contents(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0u32;
     let mut cur = String::new();
@@ -1183,7 +1183,7 @@ fn pipe_artist(body: &str) -> Option<String> {
 /// a song title: `【Ado】患者A (Patient A)` → `患者A`,
 /// `‘It’s Me’ Official MV` → `It's Me`, `DADDY ! DADDY ! DO ! feat. 鈴木愛理`
 /// → `DADDY ! DADDY ! DO !`.
-fn clean_song(raw: &str) -> String {
+pub fn clean_song(raw: &str) -> String {
     // Curly quotes read the same as straight ones in searches.
     let mut kept = String::new();
     let mut depth = 0u32;
@@ -1225,7 +1225,7 @@ fn clean_song(raw: &str) -> String {
 /// Plausible (artist, song) pairs to search for, best first, from tags that
 /// may come from YouTube, where the artist tag is the channel and the title
 /// is decorated. See `search_terms` for the first one.
-fn search_candidates(title: &str, artist: &str) -> Vec<(String, String)> {
+pub fn search_candidates(title: &str, artist: &str) -> Vec<(String, String)> {
     let original = title.trim();
     let base = clean_artist(artist);
     let mut out: Vec<(String, String)> = Vec::new();
@@ -1353,7 +1353,7 @@ const VERSIONS: &[&str] = &[
     "size", "extended", "sped", "slowed", "nightcore", "karaoke", "off",
 ];
 
-fn is_version(text: &str) -> bool {
+pub fn is_version(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric()).any(|w| VERSIONS.contains(&w.to_lowercase().as_str()))
 }
 
@@ -1389,7 +1389,7 @@ fn search_terms(title: &str, artist: &str) -> (String, String) {
 }
 
 /// Lowercase letters and digits only, for loose comparisons.
-fn normalize(s: &str) -> String {
+pub fn normalize(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 

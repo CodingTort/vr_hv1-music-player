@@ -4,9 +4,12 @@
 pub mod bars;
 pub mod lyrics;
 pub mod one_line;
+pub mod panes;
+pub mod placed;
 pub mod seek_bar;
 pub mod video;
 
 pub use bars::Bars;
 pub use one_line::one_line;
+pub use panes::Panes;
 pub use seek_bar::SeekBar;

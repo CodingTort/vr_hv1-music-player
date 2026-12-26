@@ -12,12 +12,13 @@ use crate::lyrics::{self, Lyrics, Want};
 use crate::ui::widgets::lyrics::LyricsView;
 use crate::ui::{icons, theme};
 
-pub fn view(app: &App, which: Panel) -> El<'_> {
+/// `large`: on the Now Playing page.
+pub fn view(app: &App, which: Panel, large: bool) -> El<'_> {
     let tab = |label: &'static str, p: Panel| chip(label, which == p, if which == p { Message::Loaded } else { Message::ShowPanel(p) });
     let head = row![tab("Lyrics", Panel::Lyrics), tab("Up next", Panel::Queue), space().width(Fill)].spacing(8).align_y(Center);
-    let head = if app.now_open { head } else { head.push(icon_button(icons::CLOSE, 18.0, "Close", Some(Message::ShowPanel(which)))) };
+    let head = if large { head } else { head.push(icon_button(icons::CLOSE, 18.0, "Close", Some(Message::ShowPanel(which)))) };
     let body = match which {
-        Panel::Lyrics => lyrics(app),
+        Panel::Lyrics => lyrics(app, large),
         Panel::Queue => queue(app),
     };
     column![container(head).padding(iced::Padding::from([10, 14])), body].into()
@@ -33,7 +34,7 @@ fn message<'a>(glyph: char, title: &'a str, more: String, button: Option<El<'a>>
     container(c).center(Fill).padding(24).into()
 }
 
-fn lyrics(app: &App) -> El<'_> {
+fn lyrics(app: &App, large: bool) -> El<'_> {
     let Some(song) = &app.current else {
         return message(icons::LYRICS, "Lyrics", "Play a song to see its lyrics here.".into(), None);
     };
@@ -52,7 +53,7 @@ fn lyrics(app: &App) -> El<'_> {
         }
     };
     // On the Now Playing page there is room for larger text.
-    let size = app.cfg.lyrics_size * if app.now_open { 1.2 } else { 1.0 };
+    let size = app.cfg.lyrics_size * if large { 1.2 } else { 1.0 };
     let view = LyricsView::new(lines, sheet.lyrics.is_synced(), app.clock.clone(), app.lyrics_offset, sheet.lang)
         .look(size, app.lyrics_color(), app.cfg.lyrics_align == "center")
         .readings(app.book.readings(path))

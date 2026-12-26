@@ -4,38 +4,56 @@
 
 use iced::font::Weight;
 use iced::widget::{button, column, container, image, mouse_area, row, shader, space, stack};
-use iced::{mouse, Center, Color, ContentFit, Element, Fill};
+use iced::{mouse, Center, Color, ContentFit, Element, Fill, Point, Rectangle, Size};
 
-use super::{hint, icon_button, labelled, none, one_line, panel, placeholder, player_bar, toggle_button, text, El};
+use super::{framed, handle, hint, icon_button, labelled, none, one_line, panel, placeholder, player_bar, toggle_button, text, El};
 use crate::app::{App, Drag, Menu, Message, Page, VideoState};
+use crate::ui::widgets::placed::{Place, Placed};
 use crate::ui::widgets::{video::Video, Bars, SeekBar};
+use crate::ui::theme::GAP;
 use crate::ui::{icons, theme};
 
 const TOP: f32 = 44.0;
 
+/// Whether there is nothing but the video.
+pub fn fills_the_window(app: &App) -> bool {
+    app.fullscreen && app.shows_video() && matches!(app.video, VideoState::Ready(_))
+}
+
+/// All but the player bar under it.
 pub fn view(app: &App) -> El<'_> {
-    if app.fullscreen && app.shows_video() && matches!(app.video, VideoState::Ready(_)) {
+    if fills_the_window(app) {
         return full(app);
     }
-    let bar_h = if app.cfg.progress_style == "edge" { 72.0 } else { 88.0 };
-    let room_h = app.window.height - TOP - bar_h - 4.0 * theme::GAP;
+    let at = app.glide.now;
+    let room = Size::new(app.window.width - 2.0 * GAP, app.window.height - TOP - at.bar_height() - 4.0 * GAP);
     // In a narrow window the lyrics go under the picture.
     let beside = app.window.width >= 860.0;
-    let panel_w = app.panel_width.max(app.window.width * 0.36).min(app.window.width * 0.6);
-    let side = |p| container(panel::view(app, p)).style(theme::panel(app.glass()));
-    let body: El<'_> = match app.panel {
-        Some(p) if beside => {
-            let w = app.window.width - panel_w - 3.0 * theme::GAP;
-            let handle = mouse_area(space().width(theme::GAP).height(Fill)).interaction(mouse::Interaction::ResizingHorizontally).on_press(Message::DragStart(Drag::Panel));
-            row![container(stage(app, w, room_h)).center(Fill), handle, side(p).width(panel_w).height(Fill)].into()
-        }
-        Some(p) => {
-            let h = (room_h * 0.45).max(150.0);
-            column![container(stage(app, app.window.width - 2.0 * theme::GAP, h)).center_x(Fill).height(h), side(p).width(Fill).height(Fill)].spacing(theme::GAP).into()
-        }
-        None => container(stage(app, app.window.width - 2.0 * theme::GAP, room_h)).center(Fill).into(),
+    let side = if beside {
+        Size::new(app.panel_width.max(app.window.width * 0.36).min(app.window.width * 0.6), room.height)
+    } else {
+        Size::new(room.width, room.height - (room.height * 0.45).max(150.0) - GAP)
     };
-    column![top(app), container(body).height(Fill), player_bar::view(app)].spacing(theme::GAP).padding(theme::GAP).into()
+    // The picture makes room as the panel comes in from the edge.
+    let picture = if beside {
+        Size::new((room.width - at.now_panel * (side.width + GAP)).round(), room.height)
+    } else {
+        Size::new(room.width, (room.height - at.now_panel * (side.height + GAP)).round())
+    };
+    let is_open = at.now_panel > 0.0;
+    let parts = vec![
+        top(app),
+        container(stage(app, picture.width, picture.height)).center(Fill).into(),
+        if is_open && beside { handle(Drag::Panel) } else { none() },
+        if is_open { framed(app, panel::view(app, app.last_panel, true)) } else { none() },
+    ];
+    let places = move |_| {
+        let place = |x, y, size| Place { at: Rectangle::new(Point::new(x, y), size), ..Place::default() };
+        let y = TOP + GAP;
+        let panel = if beside { place(picture.width + GAP, y, side) } else { place(0.0, y + picture.height + GAP, side) };
+        vec![place(0.0, 0.0, Size::new(room.width, TOP)), place(0.0, y, picture), place(picture.width, y, Size::new(GAP, room.height)), panel]
+    };
+    Placed::new(parts, Fill, places).into()
 }
 
 fn top(app: &App) -> El<'_> {
@@ -176,6 +194,6 @@ fn full_controls(app: &App) -> El<'_> {
     let names = column![white(song.title.clone(), 20.0, 1.0).weight(Weight::Bold), white(song.artist.clone(), 14.0, 0.75)];
     let leave = button(icons::icon(icons::FULLSCREEN_EXIT, 22.0).color(Color::WHITE)).padding(9).style(theme::ghost).on_press(Message::Fullscreen);
     let head = container(row![names.width(Fill), quality_button(app, true, dark_button), leave].spacing(10).align_y(Center)).padding(28).width(Fill).style(shade(true));
-    let foot = container(column![SeekBar::new(app.clock.clone(), song.track.duration, true).on_video(), player_bar::controls(app, true)].spacing(10).align_x(Center)).padding([24, 48]).width(Fill).style(shade(false));
+    let foot = container(column![SeekBar::new(app.clock.clone(), song.track.duration).on_video(), player_bar::controls(app, true)].spacing(10).align_x(Center)).padding([24, 48]).width(Fill).style(shade(false));
     column![head, space().height(Fill), foot].into()
 }

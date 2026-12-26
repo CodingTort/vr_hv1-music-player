@@ -20,6 +20,9 @@ mod audio;
 #[path = "../bot_exchange.rs"]
 mod bot_exchange;
 #[allow(dead_code)]
+#[path = "../catalog.rs"]
+mod catalog;
+#[allow(dead_code)]
 #[path = "../clock.rs"]
 mod clock;
 #[allow(dead_code)]
@@ -122,8 +125,6 @@ fn main() -> io::Result<()> {
 
     let mut player = audio::AudioPlayer::spawn();
     let mut audio_events = player.take_events();
-    let (spectrum_tx, mut spectrum_rx) = tokio::sync::mpsc::unbounded_channel();
-    audio::spectrum::launch(player.viz_buf.clone(), spectrum_tx);
     let (mpris_cmd_tx, mut mpris_cmds) = tokio::sync::mpsc::unbounded_channel();
     let (mpris_tx, mpris_rx) = tokio::sync::mpsc::unbounded_channel();
     audio::mpris::launch(mpris_cmd_tx, mpris_rx);
@@ -154,14 +155,8 @@ fn main() -> io::Result<()> {
                 deleted::purge_expired();
                 last_purge = Instant::now();
             }
-            // The GUI's smoothing: bars jump up with a hit, fall back slower.
-            while let Ok(bins) = spectrum_rx.try_recv() {
-                if app.output == app::Output::Laptop {
-                    for (a, b) in app.spectrum.iter_mut().zip(bins.iter()) {
-                        let k = if *b > *a { 0.7 } else { 0.25 };
-                        *a += (b - *a) * k;
-                    }
-                }
+            if app.show_spectrum && app.output == app::Output::Laptop {
+                app.spectrum = app.player.live.bars(Instant::now());
             }
             while let Ok(ev) = audio_events.try_recv() {
                 app.on_audio(ev);

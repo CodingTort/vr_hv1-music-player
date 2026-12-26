@@ -551,6 +551,11 @@ pub fn ghost(_: &iced::Theme, status: Press) -> button::Style {
     pressable(status, None, text(), 999.0)
 }
 
+/// The same in small print.
+pub fn quiet(_: &iced::Theme, status: Press) -> button::Style {
+    pressable(status, None, subtext(), 999.0)
+}
+
 /// A quiet button in the accent colour while `on`.
 pub fn toggle(on: bool) -> impl Fn(&iced::Theme, Press) -> button::Style {
     move |_, status| pressable(status, None, if on { accent() } else { subtext() }, 999.0)
