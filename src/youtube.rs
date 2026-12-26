@@ -105,18 +105,34 @@ fn fmt_duration(secs: f64) -> String {
     }
 }
 
+/// A line of yt-dlp's errors without its prefixes and advice.
+pub fn plain_error(line: &str) -> String {
+    let line = line.trim().trim_start_matches("ERROR: ");
+    // "[youtube] dQw4w9WgXcQ: Video unavailable"
+    let line = match line.strip_prefix('[').and_then(|l| l.split_once("] ")) {
+        Some((_, rest)) => rest.split_once(": ").filter(|(id, _)| !id.contains(' ')).map_or(rest, |(_, said)| said),
+        None => line,
+    };
+    let line = ["; please report", " (caused by", " Use --cookies"].iter().fold(line, |l, cut| l.split(cut).next().unwrap_or(l)).trim();
+    const OFFLINE: [&str; 5] = ["name resolution", "Name or service not known", "unreachable", "timed out", "Connection refused"];
+    if OFFLINE.iter().any(|w| line.contains(w)) {
+        return "No connection to YouTube".into();
+    }
+    line.to_string()
+}
+
 /// Condenses yt-dlp's multi-line stderr into something readable in a small
 /// dialog. Bot checks and age-gates bury the useful line in the noise, so keep
 /// the first few meaningful lines rather than the very last one.
 fn clean_error(stderr: &str, stdout: &str) -> String {
-    let mut lines: Vec<&str> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
     for src in [stderr, stdout] {
         for line in src.lines() {
             let l = line.trim();
             if l.is_empty() || l.starts_with('[') || l.starts_with('{') {
                 continue;
             }
-            lines.push(l);
+            lines.push(plain_error(l));
             if lines.len() == 4 {
                 break;
             }
@@ -153,7 +169,7 @@ pub async fn search(query: &str, limit: usize) -> Result<Vec<YtResult>, String> 
 
 async fn search_once(query: &str, limit: usize) -> Result<Vec<YtResult>, String> {
     let cfg = crate::config::get();
-    if let Some(err) = preflight(cfg) {
+    if let Some(err) = preflight(&cfg) {
         return Err(err);
     }
 
@@ -205,8 +221,9 @@ fn to_results(entries: Vec<RawEntry>) -> Vec<YtResult> {
                 title: e.title.unwrap_or_else(|| "unknown".into()),
                 uploader: e.uploader.or(e.channel).unwrap_or_default(),
                 duration: e
-                    .duration_string
-                    .or_else(|| e.duration.map(fmt_duration))
+                    .duration
+                    .map(fmt_duration)
+                    .or(e.duration_string)
                     .unwrap_or_default(),
                 url,
             })
@@ -251,7 +268,7 @@ pub struct Resolved {
 
 pub async fn resolve(link: &str) -> Result<Resolved, String> {
     let cfg = crate::config::get();
-    if let Some(err) = preflight(cfg) {
+    if let Some(err) = preflight(&cfg) {
         return Err(err);
     }
     let link = link.trim();
@@ -341,7 +358,7 @@ pub async fn download(url: &str) -> Result<Option<PathBuf>, String> {
         }
     }
     let cfg = crate::config::get();
-    if let Some(err) = preflight(cfg) {
+    if let Some(err) = preflight(&cfg) {
         return Err(err);
     }
 
@@ -433,6 +450,15 @@ pub async fn download(url: &str) -> Result<Option<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_lose_prefixes_and_advice() {
+        let offline = "ERROR: [youtube] abcdefghijk: Unable to download API page: [Errno -3] Temporary failure in name resolution (caused by TransportError('x')); please report this issue on https://github.com";
+        assert_eq!(plain_error(offline), "No connection to YouTube");
+        assert_eq!(plain_error("ERROR: [youtube] abcdefghijk: Private video. Sign in if you've been granted access"), "Private video. Sign in if you've been granted access");
+        assert_eq!(plain_error("ERROR: [youtube] abcdefghijk: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies"), "Sign in to confirm you're not a bot.");
+        assert_eq!(plain_error("ERROR: Unsupported URL: https://example.com"), "Unsupported URL: https://example.com");
+    }
 
     #[test]
     fn video_ids_are_found_in_links() {

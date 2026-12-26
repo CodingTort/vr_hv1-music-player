@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
@@ -11,6 +11,7 @@ pub const NUM_BARS: usize = 128;
 const FFT_SIZE: usize = 2048;
 const SAMPLE_RATE: f32 = 48000.0;
 
+#[allow(dead_code)] // only the terminal client uses it
 pub fn launch(viz_buf: Arc<Mutex<VecDeque<f32>>>, tx: UnboundedSender<Vec<f32>>) {
     std::thread::spawn(move || {
         let mut analyzer = Analyzer::new();
@@ -49,8 +50,47 @@ pub fn launch(viz_buf: Arc<Mutex<VecDeque<f32>>>, tx: UnboundedSender<Vec<f32>>)
     });
 }
 
+/// Bars for a view that reads them as it draws, instead of a message per
+/// frame. Nothing is computed while nobody looks.
+pub struct Live {
+    bars: Mutex<Vec<f32>>,
+    looked: Mutex<Instant>,
+}
+
+impl Live {
+    /// Copies the newest bars, and keeps them coming.
+    pub fn read(&self, into: &mut Vec<f32>) {
+        *self.looked.lock().unwrap() = Instant::now();
+        into.clone_from(&self.bars.lock().unwrap());
+    }
+}
+
+pub fn launch_live(viz_buf: Arc<Mutex<VecDeque<f32>>>) -> Arc<Live> {
+    let live = Arc::new(Live { bars: Mutex::new(vec![0.0; NUM_BARS]), looked: Mutex::new(Instant::now()) });
+    let out = live.clone();
+    std::thread::spawn(move || {
+        let mut analyzer = Analyzer::new();
+        let mut window = vec![0.0f32; FFT_SIZE];
+        loop {
+            let watched = out.looked.lock().unwrap().elapsed() < Duration::from_millis(400);
+            std::thread::sleep(Duration::from_millis(if watched { 30 } else { 200 }));
+            if !watched {
+                continue;
+            }
+            // The last FFT_SIZE samples heard; silence once the music stops.
+            let fresh: Vec<f32> = viz_buf.lock().unwrap().drain(..).collect();
+            let n = fresh.len().min(FFT_SIZE);
+            window.drain(..n);
+            window.extend_from_slice(&fresh[fresh.len() - n..]);
+            *out.bars.lock().unwrap() = if n == 0 { vec![0.0; NUM_BARS] } else { analyzer.frame(&window) };
+        }
+    });
+    live
+}
+
 /// Silent frames sent after the music stops, so the bars fall smoothly to
 /// zero before the visualiser goes quiet (about a second).
+#[allow(dead_code)] // only the terminal client uses it
 const SETTLE_FRAMES: u32 = 30;
 
 /// Turns ~33 ms of audio into bar heights (0‥1).

@@ -40,6 +40,7 @@
   #lyrics p { margin: 0; padding: 7px 14px; font-size: 18px; font-weight: 600; color: rgba(236,232,246,.38);
     transition: color .25s, transform .25s; transform-origin: left center; }
   #lyrics p.now { color: var(--text); transform: scale(1.03); }
+  #lyrics small { display: block; margin-top: 3px; font-size: 14px; font-weight: 500; opacity: .75; }
   #lyrics.plain p { color: var(--text); font-weight: 500; }
   #lyrics .note { text-align: center; color: var(--dim); font-weight: 500; padding-top: 30px; }
   #tap { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; flex-direction: column;
@@ -176,9 +177,14 @@ function applyLyrics(ly) {
     box.innerHTML = '<p class="note">No lyrics for this song</p>';
     return;
   }
-  ly.lines.forEach(([t, text], i) => {
+  ly.lines.forEach(([t, text, below]) => {
     const p = document.createElement("p");
     p.textContent = text.trim() ? text : "♪";
+    for (const line of below || []) {
+      const s = document.createElement("small");
+      s.textContent = line;
+      p.appendChild(s);
+    }
     // Tapping a line jumps there, and the box follows again at once.
     if (ly.synced) p.onclick = () => { audio.currentTime = Math.max(0, t); touchedAt = 0; centred = -1; report(); followLyrics(); };
     box.appendChild(p);

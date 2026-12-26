@@ -80,7 +80,6 @@ mod tests {
             track_number: None,
             disc_number: None,
             duration: Default::default(),
-            cover_data: None,
             genre: String::new(),
             year: None,
             play_count: 0,

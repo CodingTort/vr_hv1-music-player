@@ -18,7 +18,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 
-use crate::library::models::Track;
+use crate::library::models::Song;
 use crate::lyrics::LyricLine;
 
 const PAGE: &str = include_str!("phone.html");
@@ -90,7 +90,7 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn start(rt: &Handle, port: u16, tracks: &[Track]) -> Result<Server, String> {
+    pub fn start(rt: &Handle, port: u16, tracks: &[Song]) -> Result<Server, String> {
         let token = load_or_create_token().map_err(|e| format!("Phone player: couldn't create its key: {e}"))?;
         let (changed, _) = watch::channel(0);
         let (events_tx, events) = mpsc::unbounded_channel();
@@ -161,7 +161,7 @@ impl Server {
         self.ctx.changed.send_replace(version);
     }
 
-    pub fn set_library(&self, tracks: &[Track]) {
+    pub fn set_library(&self, tracks: &[Song]) {
         let paths = tracks.iter().map(|t| (t.id, t.path.clone())).collect();
         self.update(|s| s.paths = paths);
     }
@@ -187,7 +187,7 @@ impl Server {
 
     /// `next` follows the song when it ends, `skip` is where Next goes
     /// (they differ when repeat is on).
-    pub fn set_now(&self, track: Option<&Track>, next: Option<i64>, skip: Option<i64>, playing: bool, active: bool) {
+    pub fn set_now(&self, track: Option<&Song>, next: Option<i64>, skip: Option<i64>, playing: bool, active: bool) {
         let track = track.map(|t| {
             json!({
                 "id": t.id,
@@ -202,9 +202,10 @@ impl Server {
 
     /// Lyric times are shifted by `offset` here, so the page can match them
     /// against its own clock directly.
-    pub fn set_lyrics(&self, id: Option<i64>, lines: Option<(Vec<LyricLine>, bool)>, offset: f64) {
+    /// Each line comes with what is shown below it (pronunciation, translation).
+    pub fn set_lyrics(&self, id: Option<i64>, lines: Option<(Vec<(LyricLine, Vec<String>)>, bool)>, offset: f64) {
         let (lines, synced) = lines.unwrap_or_default();
-        let lines: Vec<_> = lines.iter().map(|l| json!([l.time.as_secs_f64() + offset, l.text])).collect();
+        let lines: Vec<_> = lines.iter().map(|(l, below)| json!([l.time.as_secs_f64() + offset, l.text, below])).collect();
         self.update(|s| s.lyrics = json!({ "id": id, "synced": synced, "lines": lines }));
     }
 }

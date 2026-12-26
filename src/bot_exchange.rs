@@ -171,7 +171,6 @@ mod tests {
             track_number: None,
             disc_number: None,
             duration: std::time::Duration::from_secs(201),
-            cover_data: None,
             genre: String::new(),
             year: None,
             play_count: 0,

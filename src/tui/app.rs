@@ -2,8 +2,8 @@
 //! key and mouse handling in `input.rs`, the phone player in `phone.rs`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mpris_server::{LoopStatus, PlaybackStatus};
@@ -12,25 +12,25 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::audio::{AudioCommand, AudioEvent, AudioPlayer, MprisCommand, MprisUpdate, PlaybackState};
-use crate::library::models::Track;
-use crate::lyrics::{LyricLine, Lyrics, Ruby};
+use crate::library::models::{Song, Track};
+use crate::lyrics::{Book, LyricLine, Query, Want};
 use crate::youtube::YtResult;
 
 // ── Background work ──────────────────────────────────────────────────────────
 
 /// Results of work done off the UI thread.
 pub enum Job {
-    Lyrics(PathBuf, Lyrics),
-    LyricsAlt(PathBuf, Lyrics),
-    Furigana(u64, Option<Vec<Vec<Ruby>>>),
+    Lyrics(crate::lyrics::Done),
     YtResults(u64, Result<Vec<YtResult>, String>),
     YtResolved(u64, Result<crate::youtube::Resolved, String>),
     YtChecked(Option<String>),
     YtPreview(String, Option<image::RgbaImage>),
     YtDownloaded(String, Result<Option<PathBuf>, String>),
     ImportDownloaded(Result<Option<PathBuf>, String>),
-    Scanned(Vec<Track>, Rescan),
+    Scanned(Vec<Song>, Rescan),
     Cover(PathBuf, Option<image::RgbaImage>),
+    /// Where a video (by its id) can be streamed from.
+    Video(String, Result<Arc<crate::video::Info>, String>),
     PhoneAddresses(Vec<String>),
 }
 
@@ -113,6 +113,14 @@ impl Items {
             Items::Groups(_, g) => g.len(),
         }
     }
+}
+
+/// The playing song's video.
+pub enum Video {
+    Loading,
+    Ready(Arc<crate::video::Info>),
+    /// Why there is none.
+    Missing(String),
 }
 
 // ── Dialogs ──────────────────────────────────────────────────────────────────
@@ -274,6 +282,8 @@ pub struct Areas {
     /// Line index of each screen row in the lyrics pane.
     pub lyric_rows: Vec<(u16, usize)>,
     pub progress: Rect,
+    /// The video's picture, while it is shown.
+    pub video: Option<Rect>,
     pub modal_rows: Rect,
     pub modal_offset: usize,
 }
@@ -297,7 +307,7 @@ pub struct App {
     jobs: UnboundedSender<Job>,
 
     // Library
-    pub tracks: Vec<Track>,
+    pub tracks: Vec<Song>,
     pub nav: Vec<Nav>,
     pub nav_cursor: usize,
     pub source: Source,
@@ -330,14 +340,7 @@ pub struct App {
 
     // Lyrics
     pub show_lyrics: bool,
-    pub lyrics: HashMap<PathBuf, Lyrics>,
-    lyrics_loading: HashSet<PathBuf>,
-    pub lyrics_alt: HashMap<PathBuf, Lyrics>,
-    alt_loading: HashSet<PathBuf>,
-    pub furigana: HashMap<u64, Option<Vec<Vec<Ruby>>>>,
-    furigana_loading: HashSet<u64>,
-    pub romaji: bool,
-    pub show_furigana: bool,
+    pub book: Book,
     pub lyrics_offset: f32,
     /// Selected lyric line while the lyrics pane has the keyboard.
     pub lyric_cursor: Option<usize>,
@@ -349,6 +352,15 @@ pub struct App {
 
     // Cover art (square, 64 px) of the playing song
     pub cover: Option<(PathBuf, image::RgbaImage)>,
+
+    // Music video, in place of the cover in the now playing view
+    pub video_on: bool,
+    pub video: Video,
+    pub screen: crate::video::Screen,
+    /// The colours on screen, so that only real changes are sent out.
+    pub video_drawn: Vec<[u8; 3]>,
+    /// Links can expire: a failed video is looked up again once.
+    video_retried: bool,
 
     // Dialogs
     pub modal: Option<Modal>,
@@ -389,7 +401,8 @@ impl App {
     pub fn new(rt: Handle, jobs: UnboundedSender<Job>, player: AudioPlayer, mpris_tx: UnboundedSender<MprisUpdate>) -> Self {
         let cfg = crate::config::get();
         let saved = crate::state::load();
-        let tracks = crate::library::scanner::scan_folder(&cfg.music_path());
+        let tracks = songs_in(&cfg.music_path());
+        let screen = crate::video::Screen::new(player.clock.clone());
         let mut app = App {
             rt,
             jobs,
@@ -419,19 +432,17 @@ impl App {
             show_spectrum: true,
             spectrum_mirrored: cfg.spectrum_style != "bottom",
             show_lyrics: saved.show_lyrics.unwrap_or(true),
-            lyrics: HashMap::new(),
-            lyrics_loading: HashSet::new(),
-            lyrics_alt: HashMap::new(),
-            alt_loading: HashSet::new(),
-            furigana: HashMap::new(),
-            furigana_loading: HashSet::new(),
-            romaji: saved.lyrics_romaji.unwrap_or(false),
-            show_furigana: true,
+            book: Book::default(),
             lyrics_offset: 0.0,
             lyric_cursor: None,
             lyric_touched: None,
             lyrics_rev: 0,
             cover: None,
+            video_on: false,
+            video: Video::Loading,
+            screen,
+            video_drawn: Vec::new(),
+            video_retried: false,
             modal: None,
             import_job: None,
             yt_search_seq: 0,
@@ -531,7 +542,7 @@ impl App {
         }
     }
 
-    fn group_key(t: &Track, g: Group) -> &str {
+    fn group_key(t: &Song, g: Group) -> &str {
         match g {
             Group::Artist => &t.artist,
             Group::Album => &t.album,
@@ -561,7 +572,7 @@ impl App {
     /// Recomputes the middle list from `source` and the search text.
     pub fn refresh_items(&mut self) {
         let q = self.query.text.to_lowercase();
-        let matches = |t: &Track| {
+        let matches = |t: &Song| {
             q.is_empty()
                 || t.title.to_lowercase().contains(&q)
                 || t.artist.to_lowercase().contains(&q)
@@ -573,19 +584,19 @@ impl App {
             Source::Nav(Nav::Songs) => Items::Tracks(self.library_order(all.into_iter().filter(|&i| matches(&self.tracks[i])).collect())),
             Source::Nav(Nav::Groups(g)) => {
                 let g = *g;
-                let mut counts: HashMap<String, usize> = HashMap::new();
-                for t in &self.tracks {
-                    *counts.entry(Self::group_key(t, g).to_string()).or_default() += 1;
+                // "MYTH & ROID" and "Myth & Roid" are one artist.
+                let mut found: HashMap<String, (String, usize)> = HashMap::new();
+                for name in self.tracks.iter().map(|t| Self::group_key(t, g)) {
+                    found.entry(name.to_lowercase()).or_insert_with(|| (name.to_string(), 0)).1 += 1;
                 }
-                let mut groups: Vec<(String, usize)> =
-                    counts.into_iter().filter(|(name, _)| q.is_empty() || name.to_lowercase().contains(&q)).collect();
+                let mut groups: Vec<(String, usize)> = found.into_iter().filter(|(key, _)| q.is_empty() || key.contains(&q)).map(|(_, group)| group).collect();
                 groups.sort_by_key(|(name, _)| name.to_lowercase());
                 Items::Groups(g, groups)
             }
             Source::Group(g, name) => {
-                let (g, name) = (*g, name.clone());
+                let (g, name) = (*g, name.to_lowercase());
                 Items::Tracks(self.library_order(
-                    all.into_iter().filter(|&i| Self::group_key(&self.tracks[i], g) == name && matches(&self.tracks[i])).collect(),
+                    all.into_iter().filter(|&i| Self::group_key(&self.tracks[i], g).to_lowercase() == name && matches(&self.tracks[i])).collect(),
                 ))
             }
             Source::Nav(Nav::Liked) => {
@@ -690,19 +701,19 @@ impl App {
         let dir = crate::config::get().music_path();
         let jobs = self.jobs.clone();
         self.rt.spawn(async move {
-            let tracks = tokio::task::spawn_blocking(move || crate::library::scanner::scan_folder(&dir)).await.unwrap_or_default();
+            let tracks = tokio::task::spawn_blocking(move || songs_in(&dir)).await.unwrap_or_default();
             let _ = jobs.send(Job::Scanned(tracks, why));
         });
     }
 
-    fn on_scanned(&mut self, tracks: Vec<Track>, why: Rescan) {
+    fn on_scanned(&mut self, tracks: Vec<Song>, why: Rescan) {
         // Keep the playing song, the queue and the selection by path.
-        let path_of = |i: usize, t: &[Track]| t.get(i).map(|t| t.path.clone());
+        let path_of = |i: usize, t: &[Song]| t.get(i).map(|t| t.path.clone());
         let current = self.current.and_then(|i| path_of(i, &self.tracks));
         let queue: Vec<PathBuf> = self.queue.iter().filter_map(|&i| path_of(i, &self.tracks)).collect();
         let next = self.shuffle_next.and_then(|i| path_of(i, &self.tracks));
         self.tracks = tracks;
-        let find = |p: &PathBuf, t: &[Track]| t.iter().position(|x| &x.path == p);
+        let find = |p: &PathBuf, t: &[Song]| t.iter().position(|x| &x.path == p);
         self.current = current.and_then(|p| find(&p, &self.tracks));
         self.queue = queue.iter().filter_map(|p| find(p, &self.tracks)).collect();
         if let Some(c) = self.current {
@@ -925,7 +936,7 @@ impl App {
         let Some(idx) = self.selected_track().or(self.current) else { return };
         let path = self.tracks[idx].path.clone();
         let liked = crate::persist::toggle_favorite(path);
-        self.tracks[idx].liked = liked;
+        self.tracks[idx].track.liked = liked;
         let title = self.tracks[idx].title.clone();
         self.info(if liked { format!("Liked “{title}”") } else { format!("Unliked “{title}”") });
         if matches!(self.source, Source::Nav(Nav::Liked)) {
@@ -966,7 +977,6 @@ impl App {
         let mut s = crate::state::load();
         s.volume = Some(self.volume);
         s.show_lyrics = Some(self.show_lyrics);
-        s.lyrics_romaji = Some(self.romaji);
         crate::state::save(&s);
     }
 
@@ -983,7 +993,7 @@ impl App {
         self.send_mpris(MprisUpdate::Status(PlaybackStatus::Stopped));
     }
 
-    fn publish_track_mpris(&self, track: &Track, art_url: Option<String>) {
+    fn publish_track_mpris(&self, track: &Song, art_url: Option<String>) {
         self.send_mpris(MprisUpdate::Metadata {
             title: track.title.clone(),
             artist: display_artist(track),
@@ -1034,128 +1044,109 @@ impl App {
         });
     }
 
+    // ── Video ────────────────────────────────────────────────────────────────
+
+    /// Switches between the cover and the video.
+    pub fn toggle_video(&mut self) {
+        self.video_on = !(self.video_on && self.now_view);
+        self.now_view |= self.video_on;
+        self.find_video();
+    }
+
+    /// Looks up the playing song's video, if videos are switched on.
+    fn find_video(&mut self) {
+        self.screen.blank();
+        self.video_retried = false;
+        if self.video_on {
+            self.look_up_video();
+        }
+    }
+
+    fn look_up_video(&mut self) {
+        let Some(track) = self.current_track() else {
+            self.video = Video::Missing("Play a song first".into());
+            return;
+        };
+        let Some(id) = track.yt_id.clone() else {
+            self.video = Video::Missing("This song didn't come from YouTube".into());
+            return;
+        };
+        self.video = Video::Loading;
+        let jobs = self.jobs.clone();
+        self.rt.spawn(async move {
+            let found = crate::video::info(&id).await;
+            let _ = jobs.send(Job::Video(id, found));
+        });
+    }
+
+    /// Width divided by height.
+    pub fn video_aspect(&self) -> f32 {
+        match &self.video {
+            Video::Ready(info) => info.formats.first().map_or(16.0 / 9.0, |f| f.width as f32 / f.height as f32),
+            _ => 16.0 / 9.0,
+        }
+    }
+
+    /// After drawing: streams the video in the size it has on the screen, or
+    /// stops it when it isn't shown. Returns how long the screen can stay as
+    /// it is.
+    pub fn after_draw(&mut self) -> Duration {
+        let moving = self.state == PlaybackState::Playing;
+        let bars = self.show_spectrum && self.spectrum.iter().any(|b| *b > 0.01);
+        let calm = match () {
+            _ if self.output == Output::Phone || bars => Duration::from_millis(33),
+            _ if moving => Duration::from_millis(100),
+            _ => Duration::from_millis(250),
+        };
+        let source = match (&self.video, self.areas.video) {
+            (Video::Ready(info), Some(at)) if self.output == Output::Laptop => crate::video::pick(&info.formats, 0, at.height as f32 * 2.0).map(|f| crate::video::Source {
+                format: f.scaled(at.width as u32, at.height as u32 * 2),
+                pixels: crate::video::Pixels::Rgb,
+                hardware: false,
+                delay_ms: crate::config::get().video_delay_ms,
+            }),
+            _ => None,
+        };
+        self.screen.play(source);
+        let wait = self.screen.tick();
+        if let Some(e) = self.screen.take_error() {
+            match self.current_track().and_then(|t| t.yt_id.clone()) {
+                Some(id) if !self.video_retried => {
+                    self.video_retried = true;
+                    crate::video::forget(&id);
+                    self.look_up_video();
+                }
+                _ => self.video = Video::Missing(e),
+            }
+        }
+        wait.map_or(calm, |w| w.min(calm))
+    }
+
     // ── Lyrics ───────────────────────────────────────────────────────────────
 
-    pub fn current_track(&self) -> Option<&Track> {
+    pub fn current_track(&self) -> Option<&Song> {
         self.current.and_then(|i| self.tracks.get(i))
     }
 
-    /// Japanese by its lyrics or by its title/artist.
-    pub fn is_japanese_song(&self, track: &Track) -> bool {
-        use crate::lyrics::{has_kana, lines_have_japanese_script, lines_look_like_romaji};
-        let lyrics_jp = match self.lyrics.get(&track.path) {
-            Some(Lyrics::Synced(l) | Lyrics::Plain(l)) => lines_have_japanese_script(l) || lines_look_like_romaji(l),
-            _ => false,
-        };
-        lyrics_jp || has_kana(&format!("{} {}", track.title, track.artist))
+    /// The playing song's lyric lines, and whether they are timed.
+    pub fn shown_lines(&self) -> Option<(&[LyricLine], bool)> {
+        let sheet = self.book.sheet(&self.current_track()?.path)?;
+        Some((sheet.lyrics.lines()?, sheet.lyrics.is_synced()))
     }
 
-    /// Korean by its lyrics or by its title/artist.
-    pub fn is_korean_song(&self, track: &Track) -> bool {
-        use crate::lyrics::{has_korean, lines_have_korean};
-        let lyrics_ko = matches!(
-            self.lyrics.get(&track.path),
-            Some(Lyrics::Synced(l) | Lyrics::Plain(l)) if lines_have_korean(l)
-        );
-        lyrics_ko || has_korean(&format!("{} {}", track.title, track.artist))
-    }
-
-    /// Whether the script switch applies to this song at all.
-    pub fn has_script_switch(&self, track: &Track) -> bool {
-        self.is_japanese_song(track) || self.is_korean_song(track)
-    }
-
-    /// `Some(true)`: show romaji/romaja made from these lyrics; `Some(false)`:
-    /// show the original (Japanese or Korean) found for romaji lyrics;
-    /// `None`: the lyrics are right as they are.
-    fn wanted_alt(&self, track: &Track) -> Option<bool> {
-        let Some(Lyrics::Synced(lines) | Lyrics::Plain(lines)) = self.lyrics.get(&track.path) else { return None };
-        let native = crate::lyrics::lines_script(lines).is_some();
-        if self.romaji && native {
-            Some(true)
-        } else if !self.romaji && !native && self.has_script_switch(track) {
-            Some(false)
-        } else {
-            None
-        }
-    }
-
-    /// The lyrics to show for `track`, and a note when the wanted version
-    /// isn't available (yet).
-    pub fn shown_lyrics(&self, track: &Track) -> (Option<&Lyrics>, Option<String>) {
-        let primary = self.lyrics.get(&track.path);
-        let Some(romaji) = self.wanted_alt(track) else { return (primary, None) };
-        let korean = self.is_korean_song(track);
-        match self.lyrics_alt.get(&track.path) {
-            Some(alt @ (Lyrics::Synced(_) | Lyrics::Plain(_))) => (Some(alt), None),
-            Some(Lyrics::Error(e)) => (primary, Some(e.clone())),
-            Some(_) if korean => (primary, Some("No Korean version on LRCLIB".into())),
-            Some(_) => (primary, Some("No Japanese version on LRCLIB".into())),
-            None if romaji && korean => (primary, Some("Converting to romaja…".into())),
-            None if romaji => (primary, Some("Converting to romaji…".into())),
-            None if korean => (primary, Some("Looking for the Korean lyrics…".into())),
-            None => (primary, Some("Looking for the Japanese lyrics…".into())),
-        }
+    pub fn song_lang(&self) -> Option<&'static str> {
+        self.book.sheet(&self.current_track()?.path)?.lang
     }
 
     /// Starts every lookup the playing song's lyrics still need.
     pub fn ensure_lyrics(&mut self) {
-        let Some(track) = self.current_track().cloned() else { return };
-        let path = track.path.clone();
-        let done = matches!(self.lyrics.get(&path), Some(l) if !matches!(l, Lyrics::Error(_)));
-        if !done {
-            if self.lyrics_loading.insert(path.clone()) {
-                let (q, jobs) = (crate::lyrics::Query::from(&track), self.jobs.clone());
-                self.rt.spawn(async move {
-                    let lyrics = crate::lyrics::load(q).await;
-                    let _ = jobs.send(Job::Lyrics(path, lyrics));
-                });
-            }
-            return;
+        let Some(q) = self.current_track().map(|t| Query::from(&t.track)) else { return };
+        for job in self.book.needed(&q) {
+            let jobs = self.jobs.clone();
+            self.rt.spawn(async move {
+                let _ = jobs.send(Job::Lyrics(job.run().await));
+            });
         }
-        // The other script, when the switch asks for it.
-        if let Some(romaji) = self.wanted_alt(&track) {
-            let have = matches!(self.lyrics_alt.get(&path), Some(l) if !matches!(l, Lyrics::Error(_)));
-            if !have && self.alt_loading.insert(path.clone()) {
-                let (lines, synced) = match self.lyrics.get(&path) {
-                    Some(Lyrics::Synced(l)) => (l.clone(), true),
-                    Some(Lyrics::Plain(l)) => (l.clone(), false),
-                    _ => return,
-                };
-                let (q, jobs) = (crate::lyrics::Query::from(&track), self.jobs.clone());
-                self.rt.spawn(async move {
-                    let alt = if romaji {
-                        crate::lyrics::romaji(q, lines, synced).await
-                    } else {
-                        crate::lyrics::japanese(q, lines, synced).await
-                    };
-                    let _ = jobs.send(Job::LyricsAlt(path, alt));
-                });
-            }
-        }
-        // Furigana for Japanese on screen.
-        if self.show_furigana {
-            let lines = match self.shown_lyrics(&track).0 {
-                Some(Lyrics::Synced(l) | Lyrics::Plain(l)) if crate::lyrics::wants_furigana(l) => l.clone(),
-                _ => return,
-            };
-            let key = furigana_key(&lines);
-            if !self.furigana.contains_key(&key) && self.furigana_loading.insert(key) {
-                let texts: Vec<String> = lines.into_iter().map(|l| l.text).collect();
-                let jobs = self.jobs.clone();
-                self.rt.spawn(async move {
-                    let ruby = crate::lyrics::furigana(texts).await.ok();
-                    let _ = jobs.send(Job::Furigana(key, ruby));
-                });
-            }
-        }
-    }
-
-    pub fn furigana_for(&self, lines: &[LyricLine]) -> Option<&Vec<Vec<Ruby>>> {
-        if !self.show_furigana {
-            return None;
-        }
-        self.furigana.get(&furigana_key(lines))?.as_ref()
     }
 
     pub fn toggle_lyrics(&mut self) {
@@ -1166,38 +1157,33 @@ impl App {
         self.save_state();
     }
 
-    pub fn toggle_romaji(&mut self) {
-        let Some(track) = self.current_track().cloned() else {
-            self.info("Play a Japanese or Korean song to switch between its script and romaji");
-            return;
+    /// Switches a line under (or readings over) the lyrics on or off.
+    pub fn toggle_extra(&mut self, want: Want) {
+        let mut cfg = crate::config::Config::clone(&crate::config::get());
+        let on = !want.is_on(&cfg);
+        want.set(&mut cfg, on);
+        crate::config::set(cfg);
+        let lang = self.song_lang();
+        let what = match want {
+            Want::Furigana => "Furigana",
+            Want::PinyinAbove => "Pinyin over the characters",
+            Want::Pronunciation => crate::lang::pronunciation_name(lang),
+            Want::Translation => "Translation",
         };
-        if !self.has_script_switch(&track) {
-            self.info("This song's lyrics aren't Japanese or Korean");
-            return;
-        }
-        let korean = self.is_korean_song(&track);
-        self.romaji = !self.romaji;
-        self.lyrics_rev += 1;
-        self.save_state();
-        self.ensure_lyrics();
-        self.info(match (self.romaji, korean) {
-            (true, true) => "Lyrics in romaja",
-            (true, false) => "Lyrics in romaji",
-            (false, true) => "Lyrics in Korean",
-            (false, false) => "Lyrics in Japanese",
+        let fits = lang.is_none() || crate::lyrics::offers(lang, want);
+        self.info(match (on, fits) {
+            (false, _) => format!("{what} off"),
+            (true, true) => format!("{what} on"),
+            (true, false) => format!("{what} on (this song doesn't need it)"),
         });
-    }
-
-    pub fn toggle_furigana(&mut self) {
-        self.show_furigana = !self.show_furigana;
+        self.lyrics_rev += 1;
         self.ensure_lyrics();
-        self.info(if self.show_furigana { "Furigana on" } else { "Furigana off" });
     }
 
     pub fn set_lyrics_offset(&mut self, secs: f32) {
         let Some(track) = self.current_track() else { return };
         let path = track.path.clone();
-        if !matches!(self.lyrics.get(&path), Some(Lyrics::Synced(_))) {
+        if !self.book.sheet(&path).is_some_and(|s| s.lyrics.is_synced()) {
             self.info("This song has no synced lyrics to shift");
             return;
         }
@@ -1229,21 +1215,24 @@ impl App {
 
     pub fn on_job(&mut self, job: Job) {
         match job {
-            Job::Lyrics(path, lyrics) => {
-                self.lyrics_loading.remove(&path);
-                self.lyrics.insert(path, lyrics);
+            Job::Lyrics(done) => {
+                self.book.finish(done);
                 self.lyrics_rev += 1;
                 self.ensure_lyrics();
             }
-            Job::LyricsAlt(path, alt) => {
-                self.alt_loading.remove(&path);
-                self.lyrics_alt.insert(path, alt);
-                self.lyrics_rev += 1;
-                self.ensure_lyrics();
-            }
-            Job::Furigana(key, ruby) => {
-                self.furigana_loading.remove(&key);
-                self.furigana.insert(key, ruby);
+            Job::Video(id, found) => {
+                if self.current_track().and_then(|t| t.yt_id.as_ref()) != Some(&id) {
+                    return;
+                }
+                self.video = match found {
+                    Ok(info) if !info.formats.is_empty() => Video::Ready(info),
+                    Ok(_) => Video::Missing("This one has no video".into()),
+                    Err(e) => Video::Missing(e),
+                };
+                // The next song's links, so that its video starts at once.
+                if let Some(next) = self.up_next().and_then(|i| self.tracks[i].yt_id.clone()) {
+                    self.rt.spawn(async move { crate::video::info(&next).await.map(|_| ()) });
+                }
             }
             Job::Cover(path, art) => {
                 if self.current_track().is_some_and(|t| t.path == path) {
@@ -1351,7 +1340,7 @@ impl App {
         // yt-dlp is checked in the background: the dialog opens at once.
         let jobs = self.jobs.clone();
         self.rt.spawn(async move {
-            let err = tokio::task::spawn_blocking(|| crate::youtube::preflight(crate::config::get())).await.ok().flatten();
+            let err = tokio::task::spawn_blocking(|| crate::youtube::preflight(&crate::config::get())).await.ok().flatten();
             let _ = jobs.send(Job::YtChecked(err));
         });
         self.modal = Some(Modal::YouTube(YtDialog {
@@ -1516,7 +1505,7 @@ impl App {
     /// Replaces the YoutubeMusicDiscordBot's saved queue with a playlist.
     pub fn export_playlist_to_bot(&mut self, name: &str) {
         let paths = crate::persist::get(|db| db.playlists.get(name).cloned().unwrap_or_default());
-        let tracks: Vec<&Track> = self.by_paths(&paths).into_iter().filter_map(|i| self.tracks.get(i)).collect();
+        let tracks: Vec<&Track> = self.by_paths(&paths).into_iter().map(|i| &self.tracks[i].track).collect();
         let dir = crate::config::expand_tilde(&self.bot_data_dir);
         match crate::bot_exchange::export_playlist(&dir, name, &tracks) {
             Ok(report) if report.skipped > 0 => self.info(format!(
@@ -1581,10 +1570,9 @@ impl App {
         let mut deleted = Vec::new();
         let mut errors = Vec::new();
         for (path, title) in &items {
-            let track = self.tracks.iter().find(|t| &t.path == path);
-            let artist = track.map(|t| t.artist.clone()).unwrap_or_default();
-            let yt_id = track.and_then(|t| t.yt_id.clone());
-            match crate::deleted::move_to_dump(path, title, &artist, yt_id.as_deref()) {
+            let track = self.tracks.iter().map(|s| &s.track).find(|t| &t.path == path);
+            let (title, artist, yt_id) = track.map_or((title.as_str(), "", None), |t| (t.title.as_str(), t.artist.as_str(), t.yt_id.as_deref()));
+            match crate::deleted::move_to_dump(path, title, artist, yt_id) {
                 Ok(_) => deleted.push(path.clone()),
                 Err(e) => errors.push(e),
             }
@@ -1608,7 +1596,7 @@ impl App {
             self.queue.clear();
             self.queue_pos = 0;
         }
-        let remaining: Vec<Track> = self.tracks.iter().filter(|t| !deleted.contains(&t.path)).cloned().collect();
+        let remaining: Vec<Song> = self.tracks.iter().filter(|t| !deleted.contains(&t.path)).cloned().collect();
         self.on_scanned(remaining, Rescan::AfterDelete);
         let n = deleted.len();
         if let Some(e) = errors.first() {
@@ -1624,7 +1612,7 @@ impl App {
     fn export_playlist(&mut self, name: &str, path: &str) {
         let path = crate::config::expand_tilde(path);
         let paths = crate::persist::get(|db| db.playlists.get(name).cloned().unwrap_or_default());
-        let tracks: Vec<&Track> = self.by_paths(&paths).into_iter().map(|i| &self.tracks[i]).collect();
+        let tracks: Vec<&Track> = self.by_paths(&paths).into_iter().map(|i| &self.tracks[i].track).collect();
         let csv = crate::playlist_io::to_csv(tracks);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).ok();
@@ -1638,7 +1626,7 @@ impl App {
     fn import_paths(&self, rows: &[crate::playlist_io::Row]) -> Vec<PathBuf> {
         rows.iter()
             .filter_map(|r| {
-                self.tracks.iter().find(|t| {
+                self.tracks.iter().map(|s| &s.track).find(|t| {
                     if r.id.is_empty() {
                         t.title.eq_ignore_ascii_case(&r.title) && t.artist.eq_ignore_ascii_case(&r.artist)
                     } else {
@@ -1702,7 +1690,7 @@ impl App {
             self.info(format!("Imported “{name}” ({found} songs)"));
             return;
         }
-        if crate::youtube::preflight(crate::config::get()).is_some() {
+        if crate::youtube::preflight(&crate::config::get()).is_some() {
             self.error(format!("Imported “{name}” ({found} songs); install yt-dlp to download the {} missing", pending.len()));
             return;
         }
@@ -1754,7 +1742,7 @@ impl App {
             self.info("Select a song to edit its tags");
             return;
         };
-        let t = &self.tracks[idx];
+        let t = &self.tracks[idx].track;
         let num = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
         let fields = vec![
             Input::new(&t.title),
@@ -1780,13 +1768,10 @@ impl App {
         match crate::library::scanner::write_tags(&path, &f[0], &f[1], &f[2], &f[3], track, disc, None, year) {
             Ok(()) => {
                 if let Some(t) = self.tracks.iter_mut().find(|t| t.path == path) {
-                    t.title = f[0].clone();
-                    t.artist = f[1].clone();
-                    t.album = f[2].clone();
-                    t.genre = f[3].clone();
-                    t.year = year;
-                    t.track_number = track;
-                    t.disc_number = disc;
+                    let mut new = t.track.clone();
+                    [&mut new.title, &mut new.artist, &mut new.album, &mut new.genre].into_iter().zip(&f).for_each(|(tag, text)| tag.clone_from(text));
+                    (new.year, new.track_number, new.disc_number) = (year, track, disc);
+                    *t = Song::new(new, crate::config::get().clean_titles);
                 }
                 self.modal = None;
                 self.refresh_items();
@@ -1820,7 +1805,7 @@ impl App {
     pub fn change_setting(&mut self, row: usize, dir: i32) {
         match row {
             0 => {
-                let presets = crate::theme::get_available_presets();
+                let presets = crate::theme::AVAILABLE_PRESETS;
                 let mut choices = vec!["auto".to_string()];
                 choices.extend(presets.iter().map(|p| p.to_string()));
                 let now = if self.theme_mode == "manual" { self.theme_preset.clone() } else { "auto".into() };
@@ -1851,17 +1836,13 @@ impl App {
         let mut cfg: crate::config::Config = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_else(|| crate::config::get().clone());
+            .unwrap_or_else(|| crate::config::Config::clone(&crate::config::get()));
         cfg.theme_mode = self.theme_mode.clone();
         cfg.theme_preset = self.theme_preset.clone();
         cfg.spectrum_style = if self.spectrum_mirrored { "mirrored" } else { "bottom" }.into();
         cfg.lyrics_online = self.lyrics_online;
         cfg.bot_data_dir = self.bot_data_dir.clone();
-        if let Err(e) = crate::persist::save_config(&cfg) {
-            self.error(format!("Couldn't save settings: {e}"));
-        } else if !self.lyrics_online || cfg.lyrics_online != crate::config::get().lyrics_online {
-            self.info("Saved. Online lyrics take effect next time you start the app");
-        }
+        crate::config::set(cfg);
     }
 
     // ── Phone ────────────────────────────────────────────────────────────────
@@ -1923,7 +1904,7 @@ impl App {
                 }
                 if let Some(track) = self.current_track().cloned() {
                     let was_playing = self.state == PlaybackState::Playing;
-                    self.player.send(AudioCommand::Play(track.path));
+                    self.player.send(AudioCommand::Play(track.track.path));
                     self.player.send(AudioCommand::Seek(self.position));
                     if !was_playing {
                         self.player.send(AudioCommand::Pause);
@@ -1964,11 +1945,13 @@ impl App {
         // Lyrics for the page, with this song's timing fix applied.
         let lyrics_key = (now, self.lyrics_rev, (self.lyrics_offset * 10.0) as i64);
         if lyrics_key != self.phone_lyrics_published {
-            let lines = self.current_track().filter(|_| now.is_some()).and_then(|t| match self.shown_lyrics(t).0 {
-                Some(Lyrics::Synced(l)) => Some((l.clone(), true)),
-                Some(Lyrics::Plain(l)) => Some((l.clone(), false)),
-                _ => None,
-            });
+            let lines = self.shown_lines().filter(|_| now.is_some());
+            let path = self.current_track().map(|t| t.path.as_path());
+            let below = |i: usize| -> Vec<String> {
+                let of = |l: Option<&[String]>| l.and_then(|l| l.get(i)).filter(|l| !l.is_empty()).cloned();
+                path.into_iter().flat_map(|p| [of(self.book.pronunciation(p)), of(self.book.translation(p))]).flatten().collect()
+            };
+            let lines = lines.map(|(l, synced)| (l.iter().enumerate().map(|(i, l)| (l.clone(), below(i))).collect(), synced));
             phone.set_lyrics(now, lines, self.lyrics_offset as f64);
             self.phone_lyrics_published = lyrics_key;
         }
@@ -2029,6 +2012,7 @@ impl App {
         self.lyrics_rev += 1;
         self.ensure_lyrics();
         self.load_cover(&track.path);
+        self.find_video();
         self.publish_track_mpris(&track, None);
         notify(&track.title, &display_artist(&track));
         // These lists change order as songs are played.
@@ -2042,15 +2026,10 @@ impl App {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/// How long the lyrics stay where the listener scrolled them.
-pub const LYRIC_PAUSE: Duration = Duration::from_secs(10);
-
-pub fn furigana_key(lines: &[LyricLine]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for l in lines {
-        l.text.hash(&mut h);
-    }
-    h.finish()
+/// The songs in the music folder, named as the desktop app names them.
+fn songs_in(dir: &Path) -> Vec<Song> {
+    let clean = crate::config::get().clean_titles;
+    crate::library::scanner::scan_folder(dir).into_iter().map(|t| Song::new(t, clean)).collect()
 }
 
 pub fn fmt_time(d: Duration) -> String {
@@ -2062,7 +2041,7 @@ pub fn fmt_time(d: Duration) -> String {
     }
 }
 
-pub fn display_artist(track: &Track) -> String {
+pub fn display_artist(track: &Song) -> String {
     if track.artist.trim().is_empty() {
         "Unknown Artist".to_string()
     } else {
@@ -2104,3 +2083,6 @@ fn notify(title: &str, artist: &str) {
         });
     }
 }
+
+/// How long the lyrics stay where the listener scrolled them.
+pub const LYRIC_PAUSE: Duration = Duration::from_secs(10);

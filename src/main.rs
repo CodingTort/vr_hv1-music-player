@@ -1,9 +1,11 @@
 mod app;
 mod audio;
 mod bot_exchange;
+mod clock;
 mod config;
 mod cover;
 mod deleted;
+mod lang;
 mod library;
 mod locale;
 mod lyrics;
@@ -12,6 +14,7 @@ mod playlist_io;
 mod state;
 mod tray;
 mod ui;
+mod video;
 mod youtube;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,6 +64,14 @@ fn main() -> iced::Result {
                 std::process::exit(1);
             }
         }
+    }
+
+    // Covers are unpacked in big pieces of memory. glibc keeps such pieces for
+    // later once it has seen a few; with a fixed limit it hands them back.
+    // SAFETY: only sets a number, before there are other threads.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
     }
 
     config::load();

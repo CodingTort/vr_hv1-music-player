@@ -4,7 +4,7 @@
 
 # vr_hv1's music player
 
-**A fast, native Linux music player with synced lyrics, furigana, romaji and YouTube downloads,**
+**A fast, native Linux music player with synced lyrics in every language, music videos and YouTube downloads,**
 **on your desktop, in a terminal, and on your phone.** It shows up on your desktop as *vr_hv1's Music Player*.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
@@ -12,7 +12,7 @@
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-blue.svg)](#requirements)
 [![Wayland & X11](https://img.shields.io/badge/Wayland%20%26%20X11-native-cyan.svg)](#requirements)
 
-![Main window: library, player with visualiser, and the synced lyrics panel with furigana](docs/screenshots/main.png)
+![Main window: the Home page, and synced lyrics with furigana, romaji and a translation](docs/screenshots/main.jpg)
 
 </div>
 
@@ -41,35 +41,47 @@ Japanese music.
 
 ## Highlights
 
-**Lyrics**
-- **Synced lyrics panel**: the line being sung lights up and the text glides along with the song.
-  Click a line to jump there, or scroll to look around: it follows the song again 10 seconds after you
-  stop. Drag the panel edge to resize it.
-- Lyrics come from a `.lrc` file next to the song, the file's embedded lyrics, or [LRCLIB](https://lrclib.net).
-  Lookups understand YouTube-style titles (`【Artist】Song (Official Video)`, `Artist (아티스트) ‘Song’ Official MV`,
-  `Artist『Song』…`) and covers (`歌ってみた`, `Cover`).
+**Lyrics, in any language**
+- **Synced lyrics**: the line being sung lights up and the text glides along with the song. Click a line to
+  jump there, or scroll to look around: it follows the song again 10 seconds after you stop.
+- **How it's pronounced, and what it means**: under each line, a switch each for the pronunciation in Latin
+  letters and for a translation into [more than 100 languages](#using-it).
+- **Japanese**: furigana above the kanji (spaced so they never overlap) and romaji, from MeCab's
+  grammar-aware readings plus corrections for the words that songs use differently. Particles are written
+  as sung (は *wa*, へ *e*, を *o*) and endings stay on their verb (愛してる *aishiteru*).
+- **Chinese**: pinyin with tone marks, read by the phrase (音樂 is *yīn yuè*, 快樂 *kuài lè*), in traditional
+  and simplified characters, under or over the line.
+- **Korean** is romanised by rule, with the sound changes between syllables. Russian, Ukrainian, Greek,
+  Arabic, Hebrew, Hindi, Tamil and others get a pronunciation line too, and right-to-left lyrics run from
+  the right.
+- **Only what your songs need is downloaded**: a reading dictionary or a font arrives with the first song in
+  that language, and can be removed again in the settings.
+- Lyrics come from a `.lrc` file next to the song, the file's embedded lyrics, [LRCLIB](https://lrclib.net),
+  or the captions of the song's video. Lookups understand YouTube-style titles
+  (`【Artist】Song (Official Video)`, `Artist (아티스트) ‘Song’ Official MV`, `Artist『Song』…`) and covers.
 - **Per-song timing fix**: if lyrics run early or late, right-click the line being sung, or nudge with `[` / `]`.
-  The adjustment is remembered.
-- Uploads with a translation woven in are skipped when a clean version exists.
 
-**Japanese and Korean**
-- **Furigana** above every kanji, using MeCab's grammar-aware readings (kakasi as a fallback), with readings
-  spaced so they never overlap each other.
-- **Japanese ⇄ Romaji switch** in the lyrics panel: particles are written as sung (は *wa*, へ *e*, を *o*),
-  auxiliaries stay on their verb (愛してる *aishiteru*) and a verified human romaji upload is preferred when
-  one exists. Both versions share the same timing, so switching never moves the highlighted line.
-- **Korean lyrics** load from LRCLIB like Japanese ones, and a **Romaja** switch romanises Hangul by rule
-  (Revised Romanization, with liaison and nasalization).
+**Song or video**
+- **Switch between the song and its music video** (`v`) without a gap: the sound stays your own file, and
+  only the picture is streamed, in step with it. Nothing is saved to disk.
+- **Choose the quality**, from 144p up to what the video has (1080p60, 1440p, 4K), or leave it on Auto, which
+  fits the window. Full screen with `F11`.
+- In the terminal client, the video plays in the terminal.
+
+![The video page with its quality menu](docs/screenshots/video.jpg)
 
 **Look and feel**
-- Rounded, evenly spaced cards with an adjustable corner radius, plus optional glass (translucent) panels.
-- **Blurred album-cover background** that dims bright covers and tints the lyrics to stay readable.
-- Large framed cover art. YouTube thumbnails are shown whole instead of cropped and zoomed in.
-- A sensitive, mirrored spectrum visualiser that follows the music's loudness.
-- Nine built-in themes, or follow your [Omarchy](https://omarchy.org) theme live.
-- Focus layout (`t`): big cover, lyrics alongside, library hidden.
+- A Home page with what you listened to, artists and albums as pages with covers, a queue, and a Now Playing page
+  with a big cover, the lyrics and a visualiser.
+- **Make it yours**, live, without restarting: 16 themes (3 of them light) or your [Omarchy](https://omarchy.org)
+  theme, any accent colour or the cover's own, a background from the playing cover, a picture, a colour or a
+  gradient, see-through panels, round or square corners, font, size of everything, compact lists, the sidebar
+  as icons or hidden, the player bar on top or at the bottom, the lyrics left or right, and which rows the
+  Home page has.
+- **Light**: 1–2% of one processor core while playing, 3% with the visualiser and lyrics running, and about
+  165 MB of memory (measured on a recent laptop).
 
-![Focus layout with the cover, controls and lyrics side by side](docs/screenshots/focus.png)
+![Four looks: light, icons only with a gradient, compact with the player on top, and the Now Playing page](docs/screenshots/looks.jpg)
 
 **Library and downloads**
 - **YouTube search and download** (`y`) through yt-dlp, with a large cover preview and automatic retries.
@@ -77,13 +89,11 @@ Japanese music.
   site yt-dlp supports) and download one song, or all of them into a new playlist.
 - **Playlist files**: export a playlist as a tiny CSV of YouTube IDs and import it on another machine.
   Songs you already have are linked, and missing ones are downloaded.
-- **Discord bot playlists**: send a playlist to [YoutubeMusicDiscordBot](https://github.com/CodingTort/YoutubeMusicDiscordBot)'s
-  queue (the **Bot** button next to a playlist; `b` in the terminal client) and bring the bot's queue back
-  as a playlist (the **Bot** import button; `I` in the terminal client), through the bot's
-  `data/playlist_cache.json`. The bot also has `/exportqueue` and `/importqueue` for the same CSV format.
+- **Discord bot playlists**: send a playlist to YoutubeMusicDiscordBot's queue and bring the bot's queue back
+  as a playlist, through the bot's `data/playlist_cache.json`.
 - Plays MP3, FLAC, OGG, Opus, WAV, AAC, M4A, AIFF and more. Browse by artist, album or genre.
 - Liked songs, play counts, Recently Played and Most Played lists, multi-select and a tag editor.
-- **Deleting songs** (`Delete` or right-click → **Delete song…**; `X` in the terminal client) moves the
+- **Deleting songs** (`Delete` or right-click → **Delete…**; `X` in the terminal client) moves the
   file and its `.lrc` into a 3-day backup dump (`~/.local/share/lavanda/deleted/`) instead of erasing it.
   After 3 days it is removed for good. Adding the song back before then — from YouTube search, a link
   or a playlist import — restores it from the dump instead of downloading it again.
@@ -94,8 +104,8 @@ Japanese music.
 - Desktop notifications when the track changes.
 
 **Terminal and phone**
-- **Terminal client** (`vrmusic`) with the same library, lyrics, furigana, romaji, YouTube and
-  playlists, album art drawn in the terminal, and mouse/touch support. It fits a phone screen over SSH.
+- **Terminal client** (`vrmusic`) with the same library, lyrics, pronunciation, translation, videos, YouTube
+  and playlists, album art drawn in the terminal, and mouse/touch support. It fits a phone screen over SSH.
 - **Listen on your phone**: press `o` and the music plays in your phone's browser (lock-screen controls,
   synced lyrics), reached privately over Tailscale or an SSH tunnel.
 
@@ -103,8 +113,8 @@ Japanese music.
 
 ```bash
 # Build tools, runtime and fonts (already use rustup? leave out `rust`)
-sudo pacman -S --needed base-devel git rust alsa-lib yt-dlp ffmpeg curl kakasi \
-    noto-fonts-cjk ttf-jetbrains-mono-nerd libnotify xdg-desktop-portal-gtk
+sudo pacman -S --needed base-devel git rust alsa-lib yt-dlp ffmpeg curl kakasi icu \
+    noto-fonts-cjk libnotify xdg-desktop-portal-gtk
 
 # Better Japanese readings (optional, from the AUR)
 yay -S mecab-git mecab-ipadic
@@ -115,8 +125,8 @@ cd vr_hv1-music-player
 make install
 ```
 
-Then install the [UDEV Gothic NF](#fonts) font, make sure `~/.local/bin` is on your `PATH`, and launch
-**vr_hv1's Music Player** from your app launcher or run `lavanda`. Your music is read from `~/Music`.
+Then make sure `~/.local/bin` is on your `PATH`, and launch **vr_hv1's Music Player** from your app launcher
+or run `lavanda`. Your music is read from `~/Music`.
 In a terminal (or over SSH), run `vrmusic`.
 
 ## Requirements
@@ -142,16 +152,17 @@ These are already present on any normal Linux desktop:
 ### Optional features
 
 Everything below is optional. When a tool is missing, the app keeps working without that one feature
-(the YouTube and Romaji features tell you what to install).
+(and tells you what to install).
 
 | Feature | Needs | Arch | Debian / Ubuntu | Fedora |
 |---|---|---|---|---|
-| YouTube search and download | `yt-dlp`, `ffmpeg` | `yt-dlp ffmpeg` | `yt-dlp ffmpeg` (or yt-dlp's [official release](https://github.com/yt-dlp/yt-dlp#installation), which stays current) | `yt-dlp ffmpeg` (RPM Fusion) |
-| Online lyrics, YouTube thumbnails | `curl` | `curl` | `curl` | `curl` |
+| YouTube search and download, videos | `yt-dlp`, `ffmpeg` | `yt-dlp ffmpeg` | `yt-dlp ffmpeg` (or yt-dlp's [official release](https://github.com/yt-dlp/yt-dlp#installation), which stays current) | `yt-dlp ffmpeg` (RPM Fusion) |
+| Online lyrics, translation, thumbnails, language downloads | `curl` | `curl` | `curl` | `curl` |
 | Romaji and furigana | `kakasi` | `kakasi` | `kakasi` | `kakasi` |
+| Pronunciation of Russian, Ukrainian, Greek and similar | `icu` (`uconv`) | `icu` | `icu-devtools` | `libicu` (provides `uconv`) |
 | Accurate Japanese readings (recommended alongside kakasi) | `mecab` with the IPAdic dictionary | AUR: `mecab-git mecab-ipadic` | `mecab mecab-ipadic-utf8` | `mecab mecab-ipadic` |
 | Track-change notifications | `notify-send` | `libnotify` | `libnotify-bin` | `libnotify` |
-| File dialogs (background image, playlist import/export) | an XDG desktop portal | `xdg-desktop-portal-gtk` (or `-hyprland`, `-kde`) | `xdg-desktop-portal-gtk` | `xdg-desktop-portal-gtk` |
+| File dialogs (background picture, playlist import/export) | an XDG desktop portal | `xdg-desktop-portal-gtk` (or `-hyprland`, `-kde`) | `xdg-desktop-portal-gtk` | `xdg-desktop-portal-gtk` |
 | Tray icon | a StatusNotifierItem tray (Waybar `tray`, KDE, GNOME with AppIndicator) | — | — | — |
 | "Show window" from the tray | Hyprland (`hyprctl`) | — | — | — |
 | Live theme following | [Omarchy](https://omarchy.org) | — | — | — |
@@ -162,11 +173,11 @@ Everything below is optional. When a tool is missing, the app keeps working with
 
 ### Fonts
 
-| Font | Used for | Install |
-|---|---|---|
-| **UDEV Gothic NF** | all text: Latin and Japanese in one matching style | Download `UDEVGothic_NF_*.zip` from the [UDEV Gothic releases](https://github.com/yuru7/udev-gothic/releases), copy the `UDEVGothicNF-*.ttf` files to `~/.local/share/fonts/`, then run `fc-cache -f` |
-| **JetBrainsMono Nerd Font** | icons | Arch: `ttf-jetbrains-mono-nerd`, others: [nerdfonts.com](https://www.nerdfonts.com/font-downloads) |
-| **Noto Sans CJK** | fallback for Chinese/Korean/Japanese text | Arch: `noto-fonts-cjk`, Debian: `fonts-noto-cjk`, Fedora: `google-noto-sans-cjk-fonts` |
+Nothing to install: the desktop app brings its own font ([Inter](https://rsms.me/inter/)) and icons, and any
+other font can be chosen in the settings. Lyrics and titles in other scripts use your system's fonts. For a
+language that none of them can show, the app downloads the matching Noto font once a song needs it. If you
+listen to Chinese, Japanese or Korean music, `noto-fonts-cjk` (Debian: `fonts-noto-cjk`, Fedora:
+`google-noto-sans-cjk-fonts`) is worth having, and it also helps your terminal.
 
 ## Installation
 
@@ -204,13 +215,26 @@ Other useful targets: `make` (build only), `make test` (run the test suite), `ma
 adding files. Browse by Artists, Albums or Genres in the sidebar. Covers come from the file's embedded art,
 or from `cover.jpg` / `folder.jpg` next to it.
 
-**Lyrics.** Press `k` or click the microphone button. To use your own lyrics, save a `.lrc` file with
+**Lyrics.** Press `k` or click the lyrics button. To use your own lyrics, save a `.lrc` file with
 the same name as the song next to it. If the lyrics are early or late, right-click the line that is being
 sung right now; the offset is saved for that song.
 
-**Japanese and Korean songs.** Use the **Romaji** / **Romaja** switch at the top of the lyrics panel.
-Japanese mode shows furigana over the kanji. Install MeCab for the most accurate readings: without it,
-kakasi is used, which sometimes misreads conjugated verbs and set phrases. Korean is romanised by rule.
+**Pronunciation and translation.** The switches under the lyrics show what the song's language offers:
+**Translation** (`g`), **Romaji** / **Pinyin** / **Romaja** / **Pronunciation** (`j`), and **Furigana** or
+**Pinyin above** for readings over the characters. The language to translate to is your system's unless you
+pick another in **Settings › Lyrics & languages**, where you also find the text size, the alignment, and what was
+downloaded for each language. Install MeCab for the most accurate Japanese readings: without it, kakasi is
+used, which sometimes misreads conjugated verbs and set phrases.
+
+![The Now Playing page: a song with furigana, romaji and an English translation](docs/screenshots/now-playing.jpg)
+
+**Videos.** Press `v`, or switch between **Song** and **Video** on the Now Playing page. The quality menu is at
+the top right; on **Auto** the picture fits the size it is shown in. Songs downloaded from YouTube know their
+video; for other files there is none. If the picture runs ahead of the sound, as with some Bluetooth headphones,
+hold it back in **Settings › Video**.
+
+**Queue.** `u` shows what plays next: click a song to jump to it, or take it out with ×. Right-click a song
+anywhere for **Play next** and **Add to queue**.
 
 **YouTube.** Press `y`, type a search and press Enter. Pick a result with `↑` / `↓` or a click to see its
 cover, then press Enter or **Download** to download it into your library.
@@ -222,32 +246,33 @@ songs: download one, or click **Download all into a playlist** (`A` in the termi
 the songs you don't have yet into a new playlist named after it, in the same order. The playlist is
 filled in when the last download finishes.
 
-**Playlist files.** Select a playlist and click its export icon to save a `.csv`. Use the import icon next
-to `+` to load one: matching songs are linked, and missing ones are downloaded from YouTube one by one.
+**Playlist files.** Right-click a playlist and choose **Save as a file…** to get a `.csv`. The **⋯** button next
+to **Playlists** loads one: matching songs are linked, and missing ones are downloaded from YouTube one by one.
 The format is `youtube_id,title,artist`, one song per line.
 
-**Discord bot.** If you run [YoutubeMusicDiscordBot](https://github.com/CodingTort/YoutubeMusicDiscordBot) on
-the same machine, point `bot_data_dir` at its `data/` folder (default `~/src/YoutubeMusicDiscordBot/data`;
-also editable under **Discord Bot Data** in Settings). Selecting a playlist and clicking its **Bot** button
-(or pressing `b` in the terminal client) replaces the bot's saved queue with that playlist's songs, matched by
-YouTube id (local files without one are skipped). The **Bot** import button next to the playlist import icon
-(or `I` in the terminal client) brings the bot's saved queue back as a new playlist, downloading songs you
-don't have yet. The bot reads the queue file when it starts; `/importqueue` in the bot does the same thing
-while it is running.
+**Discord bot.** If you run YoutubeMusicDiscordBot on the same machine, point `bot_data_dir` at its `data/`
+folder (default `~/src/YoutubeMusicDiscordBot/data`; also under **Settings › Discord bot & about**). Right-click a
+playlist and choose **Send to the Discord bot** (`b` in the terminal client) to replace the bot's saved queue
+with that playlist's songs, matched by YouTube id (local files without one are skipped). The **⋯** button next to
+**Playlists** (`I` in the terminal client) brings the bot's saved queue back as a new playlist, downloading songs
+you don't have yet. The bot reads the queue file when it starts.
 
 ## Keyboard shortcuts
 
 | Key | Action | | Key | Action |
 |---|---|---|---|---|
-| `Space` | play / pause | | `k` | lyrics panel |
-| `n` / `p` | next / previous | | `[` / `]` | lyrics 0.5 s earlier / later |
-| `→` / `←` | seek | | `t` | focus layout |
-| `+` / `-` | volume | | `v` | visualiser |
-| `s` / `r` | shuffle / repeat | | `y` | YouTube search |
-| `↑` / `↓`, `Enter` | move, play | | `c` / `a` | new playlist / add to playlist |
-| `/` | clear the search | | `l` | like |
-| `F5` | rescan library | | `e` | edit tags |
-| `Delete` | delete selected song(s) (3-day backup) | | | |
+| `Space` | play / pause | | `k` | lyrics |
+| `n` / `p` | next / previous | | `g` | translation |
+| `→` / `←` | seek | | `j` | pronunciation |
+| `+` / `-` / `m` | volume / mute | | `[` / `]` | lyrics 0.5 s earlier / later |
+| `s` / `r` | shuffle / repeat | | `u` | up next |
+| `t` | Now Playing page | | `v` | song ⇄ video |
+| `F11` | full screen | | `b` | visualiser |
+| `↑` / `↓`, `Enter` | move, play | | `y` | add music from YouTube |
+| `Ctrl+F` or `/` | search | | `l` | like |
+| `Ctrl+A` | select all | | `c` / `a` | new playlist / add to playlist |
+| `Delete` | delete selected song(s) (3-day backup) | | `e` | edit tags |
+| `Alt+←` / `Alt+→` | page back / forward | | `F5` | rescan library |
 | `Ctrl+,` | settings | | `?` | all shortcuts |
 
 Mouse: double-click a track to play it, right-click for context menus, `Ctrl+Click` / `Shift+Click` to
@@ -263,15 +288,16 @@ timing fixes and settings as the desktop app (run one of the two at a time). It 
 with 24-bit colour, including SSH apps on phones, and adapts to the size of the screen:
 
 - **Wide terminals** show the library, the song list and the lyrics side by side, with the album art,
-  progress and visualiser below.
+  progress and visualiser below. With `v`, the song's video plays in place of the album art of the now-playing
+  view.
 - **Narrow ones** (a phone held upright) show one pane at a time: switch with `Tab` or tap the tabs at the top.
 - **`t`** switches to a now-playing view with big album art and the lyrics.
 
 | Key | Action | | Key | Action |
 |---|---|---|---|---|
 | `Space` | play / pause | | `k` | lyrics pane |
-| `n` / `p` | next / previous | | `j` | Japanese / Korean ⇄ romaji |
-| `←` / `→` | seek (`Shift`: 30 s) | | `g` | furigana on / off |
+| `n` / `p` | next / previous | | `j` / `g` | pronunciation / translation |
+| `←` / `→` | seek (`Shift`: 30 s) | | `G` | furigana, or pinyin above the line |
 | `+` / `-` | volume | | `[` / `]`, `0` | lyrics earlier / later, reset |
 | `s` / `r` | shuffle / repeat this song | | `S` | sync the selected lyric line to now |
 | `Enter` | play / open artist, album… | | `c` / `a` / `d` | new playlist / add / remove song |
@@ -282,7 +308,7 @@ with 24-bit colour, including SSH apps on phones, and adapts to the size of the 
 | `Tab`, `1` `2` `3` | switch pane | | `y` | YouTube search and download |
 | `t` | now-playing view | | `o` / `O` | play on your phone ⇄ this computer / show the phone code |
 | `l` | like | | `e` | edit tags |
-| `v` | visualiser | | `,` | settings |
+| `v` / `B` | song ⇄ video / visualiser | | `,` | settings |
 | `F5` | rescan library | | `?` | all keys |
 
 Mouse and touch: click or tap to select, double-click to play, scroll, click the progress bar to seek,
@@ -336,9 +362,14 @@ volume_step = 0.05
 
 # Appearance
 theme_mode = "auto"              # "auto" follows Omarchy, "manual" uses theme_preset
-theme_preset = "lavender"        # lavender, vampire, cotton candy, catppuccin mocha,
-                                 # tokyo night, nord, gruvbox, everforest, rose pine
-use_glassmorphism = true         # translucent panels
+theme_preset = "midnight"        # midnight, graphite, black, ocean, lavender, vampire, cotton candy,
+                                 # catppuccin mocha, tokyo night, nord, gruvbox, everforest, rose pine,
+                                 # and the light ones: daylight, latte, rose pine dawn
+accent = "theme"                 # "theme", "cover" (follows the playing song) or a colour like "#ff4e6a"
+ui_font = "Inter"
+ui_scale = 1.0                   # size of everything
+density = "comfortable"          # or "compact"
+use_glassmorphism = true         # see-through panels
 corner_radius = 10.0
 background_kind = "none"         # "none", "color", "gradient", "image", "album" (blurred cover)
 background_color = "#11111b"
@@ -346,11 +377,34 @@ background_gradient_from = "#1e1b2e"
 background_gradient_to = "#0f0e17"
 background_gradient_angle = 135.0
 background_image = ""
-cover_size = 240.0               # 140–400 px
+
+# Layout
+sidebar = "full"                 # "full", "icons" or "hidden"
+player_position = "bottom"       # or "top"
+panel_side = "right"             # side of the lyrics: "right" or "left"
+progress_style = "center"        # or "edge": along the top of the player bar
+home_sections = ["recent", "most_played", "liked", "artists", "albums"]
+cover_size = 240.0               # on the Now Playing page, 160–640 px
+show_visualizer = true
+visualizer_in_bar = false        # also behind the player bar's buttons
 spectrum_style = "mirrored"      # "mirrored" or "bottom"
+clean_titles = true              # "Song" by "Artist" instead of a YouTube title and channel name
+notifications = true
 
 # Lyrics
-lyrics_online = true             # look lyrics up on lrclib.net; false = local files only
+lyrics_online = true             # look lyrics up online; false = local files only
+lyrics_size = 22.0
+lyrics_align = "left"            # or "center"
+lyrics_furigana = true
+lyrics_pinyin_above = false
+lyrics_pronunciation = false
+lyrics_translation = false
+translate_to = "auto"            # "auto" (your system's language) or a code such as "en"
+
+# Video
+video_quality = 0                # 0 = fits the window, or 480, 720, 1080, …
+video_hardware = false           # decode on the graphics card
+video_delay_ms = 0               # hold the picture back, for Bluetooth headphones
 
 # YouTube (yt-dlp)
 yt_dlp_path = "yt-dlp"
@@ -369,9 +423,10 @@ bot_data_dir = "~/src/YoutubeMusicDiscordBot/data"
 | Data | Where |
 |---|---|
 | settings | `~/.config/lavanda/config.toml` |
-| volume, lyrics panel (shown, width, romaji) | `~/.config/lavanda/state.toml` |
+| volume, window and panel sizes | `~/.config/lavanda/state.toml` |
 | playlists, likes, play counts, lyric offsets | `~/.config/lavanda/db.json` |
-| downloaded lyrics | `~/.cache/lavanda/lyrics/` |
+| downloaded lyrics and translations | `~/.cache/lavanda/lyrics/` |
+| reading dictionaries and fonts for the languages of your songs | `~/.local/share/lavanda/languages/` |
 | the phone player's secret key (delete it to make a new one) | `~/.config/lavanda/phone-key` |
 | terminal client log; songs converted for the phone | `~/.cache/lavanda/tui.log`, `~/.cache/lavanda/phone/` |
 
@@ -407,6 +462,11 @@ The player works fully offline. It only goes online for these:
 | What | Sends | To |
 |---|---|---|
 | Lyrics lookup (turn off with `lyrics_online = false`) | the playing song's title, artist and length | lrclib.net |
+| Captions, when no lyrics are found there | the song's video ID | YouTube, via yt-dlp |
+| Translation, while its switch is on | the lyrics you open | Google Translate |
+| Pronunciation of Arabic, Persian, Urdu, Hebrew, Yiddish, Amharic and the languages of India, while its switch is on | the lyrics you open | Google Translate |
+| Watching a song's video | the video ID | YouTube, via yt-dlp and ffmpeg |
+| A dictionary or font for a language in your library | nothing but the request | GitHub |
 | YouTube search and download | your search text, the link you pasted, or the video you picked | YouTube (or the pasted link's site), via yt-dlp |
 | Search-result thumbnails and cover previews | the video ID | i.ytimg.com |
 | "Search cover online" in the tag editor (only when you click it) | the album's artist and title | Google Images, in your browser |
@@ -421,12 +481,17 @@ computer itself and its Tailscale address, and only to links that carry its secr
 - Without MeCab, furigana and romaji come from kakasi, which sometimes misreads conjugated verbs and set
   phrases. Lyrics can also contain words that are written one way and sung another; furigana show the
   dictionary reading.
-- The prebuilt release needs glibc 2.43 or newer (current Arch-based systems); elsewhere, build from source.
+- Translations are made by a machine, line by line: good for the gist, not for the poetry. Google may refuse
+  them for a while after very many requests.
+- Videos need an internet connection fast enough for the chosen quality, and only songs from YouTube have one.
+- There is no pronunciation line for Thai, Khmer, Lao and Burmese.
+- The prebuilt release needs glibc 2.44 or newer (current Arch-based systems; 2.43 for the terminal client alone);
+  elsewhere, build from source.
 - "Show window" from the tray works on Hyprland; on other desktops, use your task bar.
 - Seek accuracy depends on the file format, and there is no gapless playback.
 - Run the desktop app or the terminal client, not both: they would both play, and only one gets the
   media keys.
-- The terminal client's album art needs a terminal with 24-bit colour (almost all have it).
+- The terminal client's album art and videos need a terminal with 24-bit colour (almost all have it).
 - Phone playback is controlled from the page and the terminal; while the phone is locked, commands from
   the terminal wait until the page is on screen again (the lock-screen buttons always work).
 
@@ -436,22 +501,25 @@ computer itself and its Tailscale address, and only to links that carry its secr
 src/
 ├── main.rs, app.rs         application state, messages, window
 ├── lyrics.rs               lyrics lookup, LRC parsing, romaji, furigana (MeCab / kakasi)
+├── lang.rs                 telling languages apart, pinyin, other scripts, translation, downloads
+├── video.rs, clock.rs      music videos in step with the sound
 ├── youtube.rs              yt-dlp search and download
-├── playlist_io.rs          playlist CSV export / import
+├── playlist_io.rs, bot_exchange.rs   playlist files, the Discord bot's queue
+├── deleted.rs              the 3-day backup of deleted songs
 ├── tray.rs                 system tray icon (StatusNotifierItem + dbusmenu)
 ├── cover.rs                album covers squared without cropping (shared)
 ├── config.rs, state.rs, persist.rs, locale.rs
 ├── audio/                  decoding and output, spectrum analysis, MPRIS
 ├── library/                library scanner, track model
 └── ui/
-    ├── theme.rs, icons.rs
-    ├── views/              library, player, focus layout, lyrics panel
-    └── components/         lyrics view, visualiser, dialogs, controls
+    ├── theme.rs, icons.rs  colours and styles, fonts and icons
+    ├── views/              sidebar, song lists, Home, Now Playing, panel, settings, dialogs, menus
+    └── widgets/            lyrics, visualiser, seek bar, video, one-line text
 src/tui/                    the terminal client (a second program sharing the modules above)
 ├── main.rs, app.rs         startup, state and behaviour
 ├── view.rs, input.rs, art.rs   drawing, keys and mouse, album art in the terminal
 └── phone.rs, phone.html    the phone player: small web server and the page
-assets/                     icon (Tux) and desktop entry
+assets/                     icon (Tux), desktop entry, and the fonts built into the app
 ```
 
 ## Contributing
@@ -464,8 +532,12 @@ the [changelog](CHANGELOG.md).
 - Based on [**lavanda**](https://github.com/sheep-farm/lavanda) by Flavio de Vasconcellos (MIT).
 - Icon: [**Tux**](https://commons.wikimedia.org/wiki/File:Tux.svg) by Larry Ewing (lewing@isc.tamu.edu), created with The GIMP.
 - Lyrics from [**LRCLIB**](https://lrclib.net), a free and open lyrics database.
-- Japanese readings by [**MeCab**](https://taku910.github.io/mecab/) and [**KAKASI**](http://kakasi.namazu.org/).
-- Downloads by [**yt-dlp**](https://github.com/yt-dlp/yt-dlp). Font: [**UDEV Gothic**](https://github.com/yuru7/udev-gothic) by Yuko Otawara.
+- Japanese readings by [**MeCab**](https://taku910.github.io/mecab/) and [**KAKASI**](http://kakasi.namazu.org/); Chinese ones
+  from [**phrase-pinyin-data**](https://github.com/mozillazg/phrase-pinyin-data) and [**pinyin-data**](https://github.com/mozillazg/pinyin-data) (MIT) and [**OpenCC**](https://github.com/BYVoid/OpenCC) (Apache 2.0).
+- Downloads and videos by [**yt-dlp**](https://github.com/yt-dlp/yt-dlp) and [**FFmpeg**](https://ffmpeg.org).
+- Font: [**Inter**](https://rsms.me/inter/) by Rasmus Andersson (SIL Open Font License). Icons:
+  [**Material Symbols**](https://fonts.google.com/icons) by Google (Apache 2.0). Fonts for other scripts: [**Noto**](https://fonts.google.com/noto) (SIL Open Font License).
+- The video picture above shows [**Big Buck Bunny**](https://peach.blender.org), © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
 - Built with [iced](https://iced.rs), [ratatui](https://ratatui.rs), [Symphonia](https://github.com/pdeljanov/Symphonia), [cpal](https://github.com/RustAudio/cpal), [lofty](https://github.com/Serial-ATA/lofty-rs) and [zbus](https://github.com/dbus2/zbus).
 
 Please only download music you have the right to download.

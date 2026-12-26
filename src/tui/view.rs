@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{fmt_time, App, Items, Modal, Output, Pane, TAG_FIELDS};
+use crate::app::{fmt_time, App, Items, Modal, Output, Pane, Video, TAG_FIELDS};
 use crate::audio::PlaybackState;
 use crate::lyrics::{LyricLine, Lyrics, Ruby};
 
@@ -234,7 +234,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect, p: Pal) {
             if app.narrow {
                 h.insert(0, ("tab", "pane"));
             }
-            h.extend([("/", "search"), ("k", "lyrics"), ("o", "phone"), ("y", "YouTube"), ("?", "help"), ("q", "quit")]);
+            h.extend([("/", "search"), ("k", "lyrics"), ("v", "video"), ("o", "phone"), ("y", "YouTube"), ("?", "help"), ("q", "quit")]);
             h
         }
     };
@@ -297,7 +297,7 @@ fn draw_narrow(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
 
 fn draw_nav(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
     let focused = app.pane == Pane::Nav;
-    let block = pane_block(Line::from(" Library "), focused, p);
+    let block = pane_block(Line::from(Span::styled(" Library ", Style::default().fg(p.text).add_modifier(Modifier::BOLD))), focused, p);
     let inner = block.inner(area);
     f.render_widget(block, area);
     app.areas.nav = inner;
@@ -474,12 +474,8 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
 fn draw_lyrics(f: &mut Frame, app: &mut App, area: Rect, p: Pal, bordered: bool) {
     let focused = app.pane == Pane::Lyrics;
     let mut title = vec![Span::styled(" Lyrics ", Style::default().fg(p.text).add_modifier(Modifier::BOLD))];
-    if let Some(track) = app.current_track() {
-        if app.is_japanese_song(track) {
-            title.push(Span::styled(if app.romaji { "romaji " } else { "日本語 " }, Style::default().fg(p.accent)));
-        } else if app.is_korean_song(track) {
-            title.push(Span::styled(if app.romaji { "romaja " } else { "한국어 " }, Style::default().fg(p.accent)));
-        }
+    if let Some(lang) = app.song_lang() {
+        title.push(Span::styled(format!("{} ", crate::lang::name(lang)), Style::default().fg(p.accent)));
     }
     if app.lyrics_offset != 0.0 {
         title.push(Span::styled(format!("{:+.1}s ", app.lyrics_offset), Style::default().fg(p.dim)));
@@ -497,18 +493,19 @@ fn draw_lyrics(f: &mut Frame, app: &mut App, area: Rect, p: Pal, bordered: bool)
         note(f, inner, "Nothing playing", "", p);
         return;
     };
-    let (shown, alt_note) = app.shown_lyrics(&track);
-    let (lines, synced) = match shown {
-        Some(Lyrics::Synced(l)) => (l.clone(), true),
-        Some(Lyrics::Plain(l)) => (l.clone(), false),
-        Some(Lyrics::Instrumental) => return note(f, inner, "♪ Instrumental", "", p),
-        Some(Lyrics::NotFound) => {
+    let Some(sheet) = app.book.sheet(&track.path).cloned() else { return note(f, inner, "Looking for lyrics…", "", p) };
+    let (lines, synced) = match sheet.lyrics {
+        Lyrics::Synced(l) => (l, true),
+        Lyrics::Plain(l) => (l, false),
+        Lyrics::Instrumental => return note(f, inner, "♪ Instrumental", "", p),
+        Lyrics::NotFound => {
             return note(f, inner, "No lyrics found", "To add your own, save a .lrc file next to the song, with the same name.", p)
         }
-        Some(Lyrics::Error(e)) => return note(f, inner, "Couldn't load lyrics", &e.clone(), p),
-        None => return note(f, inner, "Looking for lyrics…", "", p),
+        Lyrics::Error(e) => return note(f, inner, "Couldn't load lyrics", &e, p),
     };
-    let ruby = app.furigana_for(&lines).cloned();
+    let alt_note = app.book.note(&track.path);
+    let ruby = app.book.readings(&track.path).map(<[_]>::to_vec);
+    let below = [app.book.pronunciation(&track.path), app.book.translation(&track.path)].map(|l| l.map(<[_]>::to_vec));
     let active = if synced { active_line(&lines, app.lyric_position()) } else { None };
     let target = app.lyric_cursor.or(active).unwrap_or(0);
 
@@ -544,7 +541,12 @@ fn draw_lyrics(f: &mut Frame, app: &mut App, area: Rect, p: Pal, bordered: bool)
                 }
             }
         }
-        if ruby.is_some() && i + 1 < lines.len() {
+        for extra in below.iter().flatten().filter_map(|l| l.get(i)).filter(|l| !l.is_empty()) {
+            for part in wrap(extra, w) {
+                rows.push((Line::from(Span::styled(format!(" {part}"), reading_style)), i));
+            }
+        }
+        if (ruby.is_some() || below.iter().any(Option::is_some)) && i + 1 < lines.len() {
             rows.push((Line::from(""), i));
         }
     }
@@ -704,7 +706,40 @@ fn draw_spectrum(f: &mut Frame, app: &App, area: Rect, p: Pal) {
 
 // ── Now playing view ─────────────────────────────────────────────────────────
 
+/// The music video, as large as fits in the middle of `area`.
+fn draw_video(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
+    // A cell is as tall as two pixels of the picture.
+    let aspect = app.video_aspect();
+    let cols = (area.height as f32 * 2.0 * aspect).min(area.width as f32);
+    let (cols, rows) = (cols as u16, ((cols / aspect / 2.0).round() as u16).min(area.height));
+    let at = Rect::new(area.x + (area.width - cols) / 2, area.y + (area.height - rows) / 2, cols, rows);
+    app.areas.video = Some(at);
+    if app.output == Output::Phone {
+        return note(f, area, "No video while the phone plays", "o brings the music back to this computer", p);
+    }
+    match (&app.video, app.screen.shown()) {
+        (Video::Ready(_), Some(frame)) => crate::art::draw_frame(f.buffer_mut(), at, &frame, &mut app.video_drawn),
+        (Video::Missing(why), _) => note(f, area, why, "v goes back to the cover", p),
+        _ => note(f, area, "Loading the video…", "", p),
+    }
+}
+
 fn draw_now_view(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
+    if app.video_on {
+        // The picture gets the most room: lyrics beside it if there is
+        // width for both, else under it.
+        let beside = app.show_lyrics && !app.narrow;
+        let [main, lyrics] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(if beside { (area.width / 3).clamp(30, 60) } else { 0 })]).areas(area);
+        let under = if app.show_lyrics && !beside { Constraint::Fill(1) } else { Constraint::Length(0) };
+        let picture = if app.show_lyrics && !beside { Constraint::Length((main.width as f32 / app.video_aspect() / 2.0).ceil() as u16) } else { Constraint::Fill(1) };
+        let [picture, info, below] = Layout::vertical([picture, Constraint::Length(5), under]).areas(main);
+        draw_video(f, app, picture, p);
+        draw_now_info(f, app, info, p, true);
+        if app.show_lyrics {
+            draw_lyrics(f, app, if beside { lyrics } else { below }, p, true);
+        }
+        return;
+    }
     if app.narrow {
         // Cover on top (if there's room), then the song, then lyrics.
         let cover_h = if area.height >= 30 { (area.width / 2).min(area.height / 3) } else { 0 };
@@ -797,8 +832,9 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 ("l", "like / unlike"),
                 ("e", "edit tags"),
                 ("k", "lyrics panel"),
-                ("j", "Japanese / Korean ⇄ romaji"),
-                ("g", "furigana on / off"),
+                ("j", "pronunciation (romaji, pinyin, …)"),
+                ("g", "translation"),
+                ("G", "furigana, or pinyin over the characters"),
                 ("[  ]", "lyrics 0.5 s earlier / later"),
                 ("0", "reset lyrics timing"),
                 ("S", "sync selected lyric line to now"),
@@ -808,10 +844,11 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 ("R  D", "rename / delete playlist"),
                 ("X", "delete song (backup dump, 3 days)"),
                 ("x  i", "export / import playlist (CSV)"),
-                ("b  I", "send playlist to / get queue from Discord bot"),
+                ("b  I", "playlist to / queue from the Discord bot"),
                 ("y", "search & download from YouTube"),
                 ("o  O", "play on phone ⇄ here / phone code"),
-                ("v", "visualiser"),
+                ("v", "music video"),
+                ("B", "visualiser"),
                 (",", "settings"),
                 ("F5", "rescan library"),
                 ("q", "quit"),

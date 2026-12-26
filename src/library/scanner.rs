@@ -18,10 +18,9 @@ const COVER_FILENAMES: &[&str] = &[
     "folder.png", "Folder.png",
 ];
 
-/// Escaneia `dir` recursivamente e retorna faixas ordenadas por disco/álbum/número/título.
-/// `cover_data` é sempre `None` — carregado sob demanda via `load_cover`.
+/// Every song in `dir` and its folders, by album, disc, number and title.
 pub fn scan_folder(dir: &Path) -> Vec<Track> {
-    let mut pairs: Vec<(PathBuf, TrackInfo)> = WalkDir::new(dir)
+    let files: Vec<PathBuf> = WalkDir::new(dir)
         .follow_links(true)
         .into_iter()
         .filter_map(|e| e.ok())
@@ -29,12 +28,18 @@ pub fn scan_folder(dir: &Path) -> Vec<Track> {
         .filter_map(|entry| {
             let path = entry.path().to_path_buf();
             let ext = path.extension()?.to_str()?.to_lowercase();
-            if !AUDIO_EXTENSIONS.contains(&ext.as_str()) {
-                return None;
-            }
-            read_tags(&path).ok().map(|info| (path, info))
+            AUDIO_EXTENSIONS.contains(&ext.as_str()).then_some(path)
         })
         .collect();
+
+    // Reading tags is mostly waiting for the disk: do several at a time.
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let part = files.len().div_ceil(threads).max(1);
+    let mut pairs: Vec<(PathBuf, TrackInfo)> = std::thread::scope(|s| {
+        let read = |part: &[PathBuf]| -> Vec<_> { part.iter().filter_map(|p| Some((p.clone(), read_tags(p, dir).ok()?))).collect() };
+        let running: Vec<_> = files.chunks(part).map(|p| s.spawn(move || read(p))).collect();
+        running.into_iter().flat_map(|t| t.join().unwrap_or_default()).collect()
+    });
 
     pairs.sort_by(|(_, a), (_, b)| {
         a.album
@@ -62,7 +67,6 @@ pub fn scan_folder(dir: &Path) -> Vec<Track> {
                 track_number: info.track_number,
                 disc_number: info.disc_number,
                 duration: Duration::from_millis(info.duration_ms),
-                cover_data: None,
                 genre: info.genre,
                 year: info.year,
                 play_count,
@@ -74,7 +78,7 @@ pub fn scan_folder(dir: &Path) -> Vec<Track> {
         .collect()
 }
 
-/// Carrega a capa: tag embutida primeiro, depois arquivo de capa na pasta.
+/// A song's cover: the one in the file, else a cover image beside it.
 pub fn load_cover(path: &Path) -> Option<Vec<u8>> {
     let tagged = Probe::open(path).ok()?.read().ok()?;
     let embedded = tagged.primary_tag().and_then(|t| {
@@ -105,7 +109,7 @@ struct TrackInfo {
     yt_id: Option<String>,
 }
 
-fn read_tags(path: &Path) -> Result<TrackInfo> {
+fn read_tags(path: &Path, library: &Path) -> Result<TrackInfo> {
     let tagged = Probe::open(path)?.read()?;
     let duration_ms = tagged.properties().duration().as_millis() as u64;
     let tags = tagged.primary_tag();
@@ -122,20 +126,11 @@ fn read_tags(path: &Path) -> Result<TrackInfo> {
                 .to_string()
         });
 
-    let folder_artist = path
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or(unknown)
-        .to_string();
-
-    let folder_album = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        .unwrap_or(unknown)
-        .to_string();
+    // Without tags, Artist/Album/song.mp3 says it. The library folder itself
+    // is neither: a loose file's album isn't called "Music".
+    let folder = |p: Option<&Path>| p.filter(|p| p.starts_with(library) && *p != library).and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(str::to_string);
+    let folder_artist = folder(path.parent().and_then(Path::parent)).unwrap_or_else(|| unknown.to_string());
+    let folder_album = folder(path.parent()).unwrap_or_default();
 
     let artist = tags
         .and_then(|t| t.artist())
@@ -157,9 +152,21 @@ fn read_tags(path: &Path) -> Result<TrackInfo> {
 
     let year = tags.and_then(|t| t.year());
 
-    // yt-dlp stores the video URL in a comment-like tag; which one depends on
-    // the format, so look through every text tag.
-    let yt_id = tags.and_then(|t| t.items().filter_map(|i| i.value().text()).find_map(youtube_id));
+    // yt-dlp writes the song's link in a "purl" tag and as the comment (of an
+    // MP3, lofty only passes on the comment). Other tags may hold links too: a
+    // description often leads to other videos.
+    let yt_id = tags.and_then(|t| {
+        let links = t.items().filter_map(|i| {
+            let id = i.value().text().filter(|t| !t.trim().contains(char::is_whitespace)).and_then(youtube_id)?;
+            let rank = match i.key() {
+                ItemKey::Unknown(k) if k.eq_ignore_ascii_case("purl") => 0,
+                ItemKey::Comment => 1,
+                _ => 2,
+            };
+            Some((rank, id))
+        });
+        links.min_by_key(|(rank, _)| *rank).map(|(_, id)| id)
+    });
 
     Ok(TrackInfo {
         title,
@@ -260,4 +267,33 @@ fn cover_from_folder(path: &Path) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A song whose description links to other videos is still itself.
+    #[test]
+    fn a_songs_own_link_is_found() {
+        let dir = std::env::temp_dir().join(format!("player-tags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ext in ["mp3", "m4a", "opus", "flac"] {
+            let file = dir.join(format!("song.{ext}"));
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000", "-t", "0.2"])
+                .args(["-metadata", "description=The original: https://youtu.be/OTHERvideo1\nhttps://youtu.be/OTHERvideo2"])
+                .args(["-metadata", "synopsis=https://youtu.be/OTHERvideo3"])
+                .args(["-metadata", "comment=https://www.youtube.com/watch?v=THISvideo_1", "-metadata", "purl=https://www.youtube.com/watch?v=THISvideo_1"])
+                .arg(&file)
+                .status();
+            if !made.is_ok_and(|s| s.success()) {
+                eprintln!("skipped {ext}: ffmpeg can't make one");
+                continue;
+            }
+            let info = read_tags(&file, &dir).unwrap();
+            assert_eq!(info.yt_id.as_deref(), Some("THISvideo_1"), "{ext}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

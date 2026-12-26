@@ -3,24 +3,20 @@ use std::sync::OnceLock;
 static LOCALE: OnceLock<&'static Strings> = OnceLock::new();
 
 pub struct Strings {
-    pub no_track: &'static str,
     pub unknown: &'static str,
 }
 
 // ── Traduções ─────────────────────────────────────────────────────────────────
 
 static EN: Strings = Strings {
-    no_track: "No track",
     unknown: "Unknown",
 };
 
 static PT_BR: Strings = Strings {
-    no_track: "Nenhuma faixa",
     unknown: "Desconhecido",
 };
 
 static ES: Strings = Strings {
-    no_track: "Sin pista",
     unknown: "Desconocido",
 };
 

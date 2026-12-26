@@ -1,0 +1,12 @@
+//! Widgets of our own. The ones that follow the song read the playback clock
+//! when they draw and ask only for the redraws they need.
+
+pub mod bars;
+pub mod lyrics;
+pub mod one_line;
+pub mod seek_bar;
+pub mod video;
+
+pub use bars::Bars;
+pub use one_line::one_line;
+pub use seek_bar::SeekBar;

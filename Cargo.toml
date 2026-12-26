@@ -1,6 +1,6 @@
 [package]
 name = "lavanda"
-version = "1.4.0"
+version = "2.0.0"
 edition = "2021"
 rust-version = "1.89"
 description = "vr_hv1's Music Player: a native Linux music player with synced lyrics, furigana, romaji and YouTube downloads, a terminal client, and playback on your phone (a lavanda fork)"
@@ -12,7 +12,7 @@ categories = ["multimedia::audio"]
 
 [dependencies]
 # GUI
-iced = { version = "0.13", features = ["image", "canvas", "tokio", "advanced"] }
+iced = { version = "0.14", features = ["image", "canvas", "tokio", "advanced"] }
 
 # Native file picker (background image)
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
@@ -22,6 +22,9 @@ symphonia = { version = "0.5", features = ["all"] }
 
 # Áudio — output
 cpal = "0.15"
+
+# Which language a song is in, for the scripts many languages share
+whatlang = "0.18"
 
 # Tags / metadados
 lofty = "0.21"
@@ -83,3 +86,10 @@ lto = false
 codegen-units = 16
 strip = true
 panic = "abort"
+
+# The library that places letters gave some 65 Chinese and Japanese characters
+# (背, 胃, 胆, 胸, …) no width, so they were drawn on top of the next.
+# This is its version 0.3.2, the last that iced 0.14 can use, plus the makers'
+# one-line fix. Not needed any more once iced uses harfrust 0.4 or newer.
+[patch.crates-io]
+harfrust = { git = "https://github.com/harfbuzz/harfrust", rev = "0149dc8b9376caabd803c12ff3cc08be32242597" }

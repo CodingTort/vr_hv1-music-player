@@ -1,11 +1,13 @@
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 
-static CONFIG: OnceLock<Config> = OnceLock::new();
+/// The settings in use. They can change at any time (`set`), so callers take
+/// a snapshot with `get` instead of holding on to one.
+static CONFIG: RwLock<Option<Arc<Config>>> = RwLock::new(None);
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub music_dir: String, // String para suportar "~" antes de expandir
@@ -48,7 +50,48 @@ pub struct Config {
     // Discord bot (YoutubeMusicDiscordBot): its data folder, whose
     // playlist_cache.json is the queue exchanged with playlists here
     pub bot_data_dir: String,
+
+    // Look
+    /// "theme", "cover" (follows the playing song) or a #rrggbb colour
+    pub accent: String,
+    pub ui_font: String,
+    /// Size of everything: 1.0 = normal
+    #[serde(serialize_with = "tidy_f32")]
+    pub ui_scale: f32,
+    pub density: String, // "comfortable" | "compact"
+    // Layout
+    pub sidebar: String,         // "full" | "icons" | "hidden"
+    pub player_position: String, // "bottom" | "top"
+    pub panel_side: String,      // "right" | "left"
+    pub progress_style: String,  // "center" | "edge"
+    pub show_visualizer: bool,
+    /// Also softly behind the player bar's buttons
+    pub visualizer_in_bar: bool,
+    /// Show "Song" by "Artist" instead of a YouTube title and channel name
+    pub clean_titles: bool,
+    pub home_sections: Vec<String>,
+    pub notifications: bool,
+    // Lyrics
+    #[serde(serialize_with = "tidy_f32")]
+    pub lyrics_size: f32,
+    pub lyrics_align: String, // "left" | "center"
+    /// Readings over the characters
+    pub lyrics_furigana: bool,
+    pub lyrics_pinyin_above: bool,
+    /// How the line is pronounced, in Latin letters, below it
+    pub lyrics_pronunciation: bool,
+    pub lyrics_translation: bool,
+    pub translate_to: String, // "auto" (the system's language) or a code such as "en"
+    // Video
+    /// Tallest picture to stream (1080 = 1080p); 0 picks one to fit the window
+    pub video_quality: u32,
+    pub video_hardware: bool,
+    /// Milliseconds to hold the picture back, for Bluetooth headphones
+    pub video_delay_ms: i32,
 }
+
+/// Every part of the Home page, in its default order.
+pub const HOME_SECTIONS: [&str; 5] = ["recent", "most_played", "liked", "artists", "albums"];
 
 impl Default for Config {
     fn default() -> Self {
@@ -66,7 +109,7 @@ impl Default for Config {
             yt_dlp_output: "%(title)s.%(ext)s".into(),
             yt_search_results: 15,
             theme_mode: "auto".into(),
-            theme_preset: "lavender".into(),
+            theme_preset: "midnight".into(),
             use_glassmorphism: true,
             corner_radius: 10.0,
             background_kind: "none".into(),
@@ -80,6 +123,29 @@ impl Default for Config {
             cover_size: 240.0,
             phone_port: 8337,
             bot_data_dir: crate::bot_exchange::DEFAULT_DIR.into(),
+            accent: "theme".into(),
+            ui_font: "Inter".into(),
+            ui_scale: 1.0,
+            density: "comfortable".into(),
+            sidebar: "full".into(),
+            player_position: "bottom".into(),
+            panel_side: "right".into(),
+            progress_style: "center".into(),
+            show_visualizer: true,
+            visualizer_in_bar: false,
+            clean_titles: true,
+            home_sections: HOME_SECTIONS.map(String::from).to_vec(),
+            notifications: true,
+            lyrics_size: 22.0,
+            lyrics_align: "left".into(),
+            lyrics_furigana: true,
+            lyrics_pinyin_above: false,
+            lyrics_pronunciation: false,
+            lyrics_translation: false,
+            translate_to: "auto".into(),
+            video_quality: 0,
+            video_hardware: false,
+            video_delay_ms: 0,
         }
     }
 }
@@ -94,11 +160,22 @@ impl Config {
 // ── Inicialização ─────────────────────────────────────────────────────────────
 
 pub fn load() {
-    CONFIG.get_or_init(|| read_or_default());
+    get();
 }
 
-pub fn get() -> &'static Config {
-    CONFIG.get_or_init(|| read_or_default())
+pub fn get() -> Arc<Config> {
+    if let Some(cfg) = CONFIG.read().unwrap().as_ref() {
+        return cfg.clone();
+    }
+    CONFIG.write().unwrap().get_or_insert_with(|| Arc::new(read_or_default())).clone()
+}
+
+/// Puts new settings into use at once, everywhere, and saves them.
+pub fn set(cfg: Config) {
+    if let Ok(text) = toml::to_string_pretty(&cfg) {
+        crate::persist::write_later(config_path(), text);
+    }
+    *CONFIG.write().unwrap() = Some(Arc::new(cfg));
 }
 
 fn read_or_default() -> Config {
@@ -108,15 +185,16 @@ fn read_or_default() -> Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).ok();
         }
-        std::fs::write(&path, DEFAULT_CONFIG).ok();
-        eprintln!("lavanda: configuração criada em {}", path.display());
-        return Config::default();
+        let cfg = Config::default();
+        std::fs::write(&path, toml::to_string_pretty(&cfg).unwrap_or_default()).ok();
+        eprintln!("lavanda: settings created in {}", path.display());
+        return cfg;
     }
 
     let content = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("lavanda: erro ao ler config: {e}");
+            eprintln!("lavanda: could not read the settings: {e}");
             return Config::default();
         }
     };
@@ -124,7 +202,7 @@ fn read_or_default() -> Config {
     match toml::from_str::<Config>(&content) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("lavanda: config inválida ({e}), usando padrões");
+            eprintln!("lavanda: the settings file has a mistake ({e}); using the defaults");
             Config::default()
         }
     }
@@ -160,10 +238,6 @@ pub fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
-// ── Config padrão gerada na primeira execução ─────────────────────────────────
-
-const DEFAULT_CONFIG: &str = "# lavanda - configuration file\n# ~/.config/lavanda/config.toml\n\nmusic_dir = \"~/Music\"\nvolume = 0.8\nshuffle = false\nrepeat = false\nlanguage = \"auto\"\nseek_step = 5\nvolume_step = 0.05\nyt_dlp_path = \"yt-dlp\"\nyt_dlp_format = \"mp3\"\nyt_dlp_quality = \"128K\"\nyt_dlp_output = \"%(title)s.%(ext)s\"\nyt_search_results = 15\ntheme_mode = \"auto\"\ntheme_preset = \"lavender\"\nuse_glassmorphism = true\ncorner_radius = 10.0\nbackground_kind = \"none\"\nbackground_color = \"#11111b\"\nbackground_gradient_from = \"#1e1b2e\"\nbackground_gradient_to = \"#0f0e17\"\nbackground_gradient_angle = 135.0\nbackground_image = \"\"\nlyrics_online = true\nspectrum_style = \"mirrored\"\ncover_size = 240.0\nphone_port = 8337\nbot_data_dir = \"~/src/YoutubeMusicDiscordBot/data\"\n";
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -175,5 +249,14 @@ mod tests {
         assert!(text.contains("volume_step = 0.05\n"), "{text}");
         let back: super::Config = toml::from_str(&text).unwrap();
         assert_eq!(back.volume, 0.01);
+    }
+
+    #[test]
+    fn settings_files_from_older_versions_still_load() {
+        let old = "music_dir = \"~/Music\"\ntheme_mode = \"manual\"\ntheme_preset = \"rose pine\"\ncorner_radius = 20.0\n";
+        let cfg: super::Config = toml::from_str(old).unwrap();
+        assert_eq!((cfg.theme_preset.as_str(), cfg.corner_radius), ("rose pine", 20.0));
+        // Everything new has its default.
+        assert_eq!((cfg.sidebar.as_str(), cfg.video_quality, cfg.lyrics_translation), ("full", 0, false));
     }
 }

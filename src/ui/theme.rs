@@ -35,7 +35,32 @@ struct Palette {
     red: Color,
 }
 
+/// How well two colours can be told apart, from 1 to 21 (as WCAG, the
+/// accessibility rules for the web, counts it; text needs 4.5).
+pub fn contrast(a: Color, b: Color) -> f32 {
+    let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let light = |c: Color| 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b) + 0.05;
+    let (a, b) = (light(a), light(b));
+    if a > b { a / b } else { b / a }
+}
+
 impl Palette {
+    /// Makes the quieter text of a theme readable on its panels: many themes
+    /// mean those colours for code comments, not for names and numbers.
+    fn legible(mut self) -> Self {
+        for (quiet, least) in [(true, 6.0), (false, 3.4)] {
+            let mut c = if quiet { self.subtext } else { self.overlay0 };
+            for _ in 0..20 {
+                if contrast(c, self.mantle) >= least {
+                    break;
+                }
+                c = lerp_color(c, self.text, 0.1);
+            }
+            *(if quiet { &mut self.subtext } else { &mut self.overlay0 }) = c;
+        }
+        self
+    }
+
     fn default_lavender() -> Self {
         Palette {
             base: hex(0x11, 0x11, 0x1b),
@@ -51,7 +76,24 @@ impl Palette {
     }
 
     fn from_preset(name: &str) -> Self {
+        Self::preset_as_made(name).legible()
+    }
+
+    fn preset_as_made(name: &str) -> Self {
+        // (base, mantle, surface0, overlay0, text, subtext, accent, green, red)
+        let p = |c: [u32; 9]| {
+            let [base, mantle, surface0, overlay0, text, subtext, accent, green, red] =
+                c.map(|v| hex((v >> 16) as u8, (v >> 8) as u8, v as u8));
+            Palette { base, mantle, surface0, overlay0, text, subtext, accent, green, red }
+        };
         match name.to_lowercase().as_str() {
+            "midnight" => p([0x0f0f10, 0x18181b, 0x2a2a2f, 0x7a7a85, 0xf4f4f6, 0xa9a9b4, 0xff4e6a, 0x4ade80, 0xff5c5c]),
+            "graphite" => p([0x17191d, 0x1f2228, 0x31353e, 0x7f8796, 0xeceff4, 0xaab2c0, 0x5b9dff, 0x5fd38d, 0xff6b6b]),
+            "black" => p([0x000000, 0x0c0c0d, 0x222225, 0x74747e, 0xffffff, 0xa6a6b0, 0x1ed760, 0x1ed760, 0xff5c5c]),
+            "ocean" => p([0x0b1620, 0x11202d, 0x1f3547, 0x6b8499, 0xe6f1fa, 0xa3b8c9, 0x38bdf8, 0x5eead4, 0xfb7185]),
+            "daylight" => p([0xf6f6f8, 0xffffff, 0xe4e4ea, 0x8d8d99, 0x17171c, 0x5d5d6a, 0xe5264b, 0x15803d, 0xdc2626]),
+            "latte" => p([0xe6e9ef, 0xeff1f5, 0xccd0da, 0x8c8fa1, 0x4c4f69, 0x6c6f85, 0x8839ef, 0x40a02b, 0xd20f39]),
+            "rose pine dawn" => p([0xf2e9e1, 0xfaf4ed, 0xdfdad9, 0x9893a5, 0x575279, 0x797593, 0xb4637a, 0x286983, 0xb4637a]),
             "vampire" | "dracula" => Palette {
                 base: hex(0x14, 0x0b, 0x0b),
                 mantle: hex(0x1a, 0x10, 0x10),
@@ -148,8 +190,7 @@ impl Palette {
 fn palette_mutex() -> &'static Mutex<Palette> {
     PALETTE.get_or_init(|| {
         let p = try_load_omarchy_theme().unwrap_or_else(|| {
-            eprintln!("lavanda: tema Omarchy não encontrado, usando lavender padrão");
-            Palette::default_lavender()
+            Palette::from_preset("midnight")
         });
         Mutex::new(p)
     })
@@ -161,6 +202,10 @@ pub fn set_manual_preset(name: &str) {
 }
 
 pub const AVAILABLE_PRESETS: &[&str] = &[
+    "midnight",
+    "graphite",
+    "black",
+    "ocean",
     "lavender",
     "vampire",
     "cotton candy",
@@ -170,23 +215,21 @@ pub const AVAILABLE_PRESETS: &[&str] = &[
     "gruvbox",
     "everforest",
     "rose pine",
+    "daylight",
+    "latte",
+    "rose pine dawn",
 ];
 
-pub fn get_available_presets() -> &'static [&'static str] {
-    AVAILABLE_PRESETS
+/// A theme's background, panel, text and accent colours, for its preview.
+pub fn preview(name: &str) -> [Color; 4] {
+    let p = Palette::from_preset(name);
+    [p.base, p.surface0, p.text, p.accent]
 }
 
 /// Inicializa a paleta na primeira execução.
 #[allow(dead_code)]
 pub fn load_system_theme() {
     let _ = palette_mutex();
-}
-
-/// Relê o tema do Omarchy em disco e atualiza a paleta sem reiniciar.
-pub fn reload_system_theme() {
-    if let Some(new) = try_load_omarchy_theme() {
-        *palette_mutex().lock().unwrap() = new;
-    }
 }
 
 pub fn reload_with_mode(mode: &str, preset: &str) {
@@ -216,6 +259,12 @@ pub fn read_current_theme_name() -> String {
         .to_string()
 }
 
+/// Whether there is a system theme to follow.
+pub fn has_system_theme() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| try_load_omarchy_theme().is_some())
+}
+
 fn try_load_omarchy_theme() -> Option<Palette> {
     let home = home_dir()?;
 
@@ -234,8 +283,7 @@ fn try_load_omarchy_theme() -> Option<Palette> {
         .or_else(|_| std::fs::read_to_string(&system_path))
         .ok()?;
 
-    eprintln!("lavanda: carregando tema \"{}\"", theme_name);
-    parse_colors_toml(&content)
+    parse_colors_toml(&content).map(Palette::legible)
 }
 
 fn parse_colors_toml(content: &str) -> Option<Palette> {
@@ -364,9 +412,42 @@ color_fn!(surface0, surface0);
 color_fn!(overlay0, overlay0);
 color_fn!(text, text);
 color_fn!(subtext, subtext);
-color_fn!(accent, accent);
 color_fn!(green, green);
 color_fn!(red, red);
+
+/// Replaces the theme's accent: a colour picked in the settings, or the
+/// playing cover's. `None` goes back to the theme's own.
+static ACCENT: Mutex<Option<Color>> = Mutex::new(None);
+
+pub fn set_accent(color: Option<Color>) {
+    *ACCENT.lock().unwrap() = color;
+}
+
+pub fn accent() -> Color {
+    ACCENT.lock().unwrap().unwrap_or_else(|| palette_mutex().lock().unwrap().accent)
+}
+
+pub fn is_light() -> bool {
+    luminance(base()) > 0.5
+}
+
+/// Black or white, whichever reads better on `c`.
+pub fn on(c: Color) -> Color {
+    if luminance(c) > 0.55 { hex(0x12, 0x12, 0x16) } else { Color::WHITE }
+}
+
+/// A colour from a cover, light or dark enough to read in this theme, also
+/// on its lighter panels.
+pub fn readable(c: Color) -> Color {
+    let end = if is_light() { Color::BLACK } else { Color::WHITE };
+    let enough = if is_light() { 5.0 } else { 7.0 };
+    (0..20).map(|i| lerp_color(c, end, i as f32 * 0.05)).find(|c| contrast(*c, base()) >= enough).unwrap_or(end)
+}
+
+/// Lifts a surface a little: hovered rows, pressed buttons.
+pub fn tint(amount: f32) -> Color {
+    with_alpha(text(), amount)
+}
 
 // ── Utilitários ──────────────────────────────────────────────────────────────
 
@@ -387,215 +468,258 @@ pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-// ── Estilos de Container ──────────────────────────────────────────────────────
+// ── Styles ────────────────────────────────────────────────────────────────────
 
-/// Gap between the window's cards (and around them).
-pub const CARD_GAP: f32 = 12.0;
+/// Gap between the window's panels.
+pub const GAP: f32 = 8.0;
 
-/// Padding that keeps a card's contents (row highlights, bars) inside its
-/// rounded corners: iced doesn't clip children to the border radius, and
-/// a 45° point of the curve sits 0.29 × radius in from each edge.
-pub fn card_inset() -> f32 {
-    (corner_radius() * 0.3).ceil()
+fn rounded(radius: f32) -> Border {
+    Border { radius: radius.into(), ..Border::default() }
 }
 
-pub fn card(_: &iced::Theme) -> container::Style {
+/// Corner radius for things inside a panel, following the setting.
+pub fn small_radius() -> f32 {
+    (corner_radius() * 0.6).clamp(0.0, 12.0)
+}
+
+/// Sidebar, content, lyrics and player: see-through when `glass`.
+pub fn panel(glass: bool) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(with_alpha(mantle(), if !glass { 1.0 } else if is_light() { 0.78 } else { 0.62 }).into()),
+        border: Border { color: tint(0.06), width: 1.0, radius: corner_radius().into() },
+        ..Default::default()
+    }
+}
+
+pub fn fill(color: Color, radius: f32) -> impl Fn(&iced::Theme) -> container::Style {
+    move |_| container::Style { background: Some(color.into()), border: rounded(radius), ..Default::default() }
+}
+
+/// Dialogs and menus, above everything else.
+pub fn popup(_: &iced::Theme) -> container::Style {
     container::Style {
-        background: Some(iced::Background::Color(mantle())),
-        border: Border {
-            color: surface0(),
-            width: 1.0,
-            radius: corner_radius().into(),
-        },
+        background: Some(lerp_color(mantle(), surface0(), 0.45).into()),
+        border: Border { color: tint(0.1), width: 1.0, radius: corner_radius().clamp(8.0, 16.0).into() },
+        shadow: iced::Shadow { color: with_alpha(Color::BLACK, 0.45), offset: iced::Vector::new(0.0, 8.0), blur_radius: 32.0 },
         ..Default::default()
     }
 }
 
-pub fn header(_: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(iced::Background::Color(mantle())),
-        ..Default::default()
-    }
+pub fn scrim(_: &iced::Theme) -> container::Style {
+    container::Style { background: Some(with_alpha(Color::BLACK, 0.55).into()), ..Default::default() }
 }
 
-pub fn header_glass(_: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(iced::Background::Color(with_alpha(base(), 0.6))),
-        border: Border { radius: corner_radius().into(), width: 0.0, color: Color::TRANSPARENT },
-        ..Default::default()
-    }
+/// The search box: a pill, readable right on the background picture.
+pub fn search(_: &iced::Theme, status: text_input::Status) -> text_input::Style {
+    let mut s = input(&iced::Theme::Dark, status);
+    s.border.radius = 999.0.into();
+    s.background = with_alpha(lerp_color(mantle(), text(), 0.07), 0.8).into();
+    s.placeholder = subtext();
+    s.icon = subtext();
+    s
 }
 
-pub fn sidebar(_: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(iced::Background::Color(mantle())),
-        border: Border {
-            color: surface0(),
-            width: 1.0,
-            radius: corner_radius().into(),
-        },
-        ..Default::default()
-    }
+pub fn gradient(from: Color, to: Color, angle_deg: f32) -> impl Fn(&iced::Theme) -> container::Style {
+    let g = iced::gradient::Linear::new(iced::Radians(angle_deg.to_radians())).add_stop(0.0, from).add_stop(1.0, to);
+    move |_| container::Style { background: Some(g.into()), ..Default::default() }
 }
 
-pub fn sidebar_glass(_: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(iced::Background::Color(with_alpha(mantle(), 0.6))),
-        border: Border {
-            color: with_alpha(surface0(), 0.7),
-            width: 1.0,
-            radius: corner_radius().into(),
-        },
-        ..Default::default()
-    }
-}
+use iced::widget::button::{self, Status as Press};
 
-pub fn selected_row(_: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(iced::Background::Color(with_alpha(accent(), 0.15))),
-        border: Border {
-            color: with_alpha(accent(), 0.4),
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-pub fn player_panel(_: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(iced::Background::Color(mantle())),
-        border: Border {
-            color: surface0(),
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-pub fn player_panel_glass(_: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(iced::Background::Color(with_alpha(mantle(), 0.6))),
-        border: Border {
-            color: with_alpha(surface0(), 0.7),
-            width: 1.0,
-            radius: corner_radius().into(),
-        },
-        ..Default::default()
-    }
-}
-
-pub fn album_header(_: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(iced::Background::Color(with_alpha(surface0(), 0.5))),
-        border: Border {
-            color: with_alpha(accent(), 0.2),
-            width: 0.0,
-            radius: corner_radius().into(),
-        },
-        ..Default::default()
-    }
-}
-
-pub fn primary_button(_: &iced::Theme, status: iced::widget::button::Status) -> iced::widget::button::Style {
-    let is_hovered = matches!(
-        status,
-        iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-    );
-    iced::widget::button::Style {
-        background: Some(iced::Background::Color(if is_hovered {
-            lerp_color(accent(), text(), 0.15)
-        } else {
-            accent()
-        })),
-        text_color: base(),
-        border: Border { radius: corner_radius().into(), ..Default::default() },
-        ..Default::default()
-    }
-}
-
-pub fn secondary_button(_: &iced::Theme, status: iced::widget::button::Status) -> iced::widget::button::Style {
-    let is_hovered = matches!(
-        status,
-        iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed
-    );
-    iced::widget::button::Style {
-        background: Some(iced::Background::Color(if is_hovered { surface0() } else { mantle() })),
-        text_color: text(),
-        border: Border { radius: corner_radius().into(), width: 1.0, color: surface0() },
-        ..Default::default()
-    }
-}
-
-pub fn pick_list(_: &iced::Theme, _: iced::widget::pick_list::Status) -> iced::widget::pick_list::Style {
-    iced::widget::pick_list::Style {
-        background: iced::Background::Color(mantle()),
-        border: Border { radius: corner_radius().into(), width: 1.0, color: surface0() },
-        text_color: text(),
-        placeholder_color: overlay0(),
-        handle_color: text(),
-    }
-}
-
-pub fn dialog_input(_: &iced::Theme, status: text_input::Status) -> text_input::Style {
-    let border_color = match status {
-        text_input::Status::Focused => accent(),
-        _ => surface0(),
+fn pressable(status: Press, rest: Option<Color>, text_color: Color, radius: f32) -> button::Style {
+    let lift = match status {
+        Press::Hovered => 0.08,
+        Press::Pressed => 0.14,
+        _ => 0.0,
     };
+    let background = match (rest, lift > 0.0) {
+        (Some(c), true) => Some(lerp_color(c, text(), lift)),
+        (Some(c), false) => Some(c),
+        (None, true) => Some(tint(lift)),
+        (None, false) => None,
+    };
+    button::Style {
+        background: background.map(Into::into),
+        text_color: if matches!(status, Press::Disabled) { with_alpha(text_color, 0.35) } else { text_color },
+        border: rounded(radius),
+        ..Default::default()
+    }
+}
+
+/// Icon buttons and other quiet ones: nothing but a highlight on hover.
+pub fn ghost(_: &iced::Theme, status: Press) -> button::Style {
+    pressable(status, None, text(), 999.0)
+}
+
+/// A quiet button in the accent colour while `on`.
+pub fn toggle(on: bool) -> impl Fn(&iced::Theme, Press) -> button::Style {
+    move |_, status| pressable(status, None, if on { accent() } else { subtext() }, 999.0)
+}
+
+/// Song rows, menu entries: square-ish, lit when `selected`.
+pub fn row(selected: bool) -> impl Fn(&iced::Theme, Press) -> button::Style {
+    move |_, status| {
+        let mut s = pressable(status, None, text(), small_radius());
+        if selected {
+            s.background = Some(with_alpha(accent(), if matches!(status, Press::Hovered) { 0.24 } else { 0.18 }).into());
+        }
+        s
+    }
+}
+
+/// Sidebar entries.
+pub fn nav(active: bool) -> impl Fn(&iced::Theme, Press) -> button::Style {
+    move |_, status| {
+        let mut s = pressable(status, None, if active { text() } else { subtext() }, small_radius());
+        if active {
+            s.background = Some(tint(0.1).into());
+        } else if matches!(status, Press::Hovered) {
+            s.text_color = text();
+        }
+        s
+    }
+}
+
+/// Filter chips and segmented controls.
+pub fn chip(active: bool) -> impl Fn(&iced::Theme, Press) -> button::Style {
+    move |_, status| {
+        if active {
+            pressable(status, Some(text()), base(), 999.0)
+        } else {
+            let mut s = pressable(status, None, text(), 999.0);
+            s.background = Some(tint(if matches!(status, Press::Hovered) { 0.16 } else { 0.08 }).into());
+            s
+        }
+    }
+}
+
+pub fn primary(_: &iced::Theme, status: Press) -> button::Style {
+    pressable(status, Some(accent()), on(accent()), 999.0)
+}
+
+/// The round play button.
+pub fn play(_: &iced::Theme, status: Press) -> button::Style {
+    pressable(status, Some(text()), base(), 999.0)
+}
+
+pub fn secondary(_: &iced::Theme, status: Press) -> button::Style {
+    let mut s = pressable(status, None, text(), 999.0);
+    s.background = Some(tint(if matches!(status, Press::Hovered) { 0.16 } else { 0.08 }).into());
+    s
+}
+
+pub fn danger(_: &iced::Theme, status: Press) -> button::Style {
+    pressable(status, Some(red()), on(red()), 999.0)
+}
+
+pub fn input(_: &iced::Theme, status: text_input::Status) -> text_input::Style {
+    let focused = matches!(status, text_input::Status::Focused { .. });
     text_input::Style {
-        background: iced::Background::Color(with_alpha(surface0(), 0.5)),
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: corner_radius().into(),
-        },
+        background: tint(if focused { 0.1 } else { 0.07 }).into(),
+        border: Border { color: if focused { with_alpha(accent(), 0.8) } else { tint(0.08) }, width: 1.0, radius: small_radius().into() },
         icon: overlay0(),
         placeholder: overlay0(),
         value: text(),
-        selection: with_alpha(accent(), 0.3),
+        selection: with_alpha(accent(), 0.35),
     }
 }
 
-pub fn base_style_glass(_: &iced::Theme) -> container::Style {
-    container::Style {
-        background: Some(iced::Background::Color(with_alpha(base(), 0.4))),
-        ..Default::default()
+pub fn pick_list(_: &iced::Theme, status: iced::widget::pick_list::Status) -> iced::widget::pick_list::Style {
+    let active = !matches!(status, iced::widget::pick_list::Status::Active);
+    iced::widget::pick_list::Style {
+        background: tint(if active { 0.12 } else { 0.07 }).into(),
+        border: Border { radius: small_radius().into(), width: 1.0, color: tint(0.08) },
+        text_color: text(),
+        placeholder_color: overlay0(),
+        handle_color: subtext(),
     }
 }
 
-pub fn base_style_solid(c: Color) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_: &iced::Theme| container::Style {
-        background: Some(iced::Background::Color(c)),
-        ..Default::default()
+pub fn menu(_: &iced::Theme) -> iced::overlay::menu::Style {
+    iced::overlay::menu::Style {
+        background: lerp_color(mantle(), surface0(), 0.6).into(),
+        border: Border { radius: small_radius().into(), width: 1.0, color: tint(0.12) },
+        text_color: text(),
+        selected_text_color: on(accent()),
+        selected_background: accent().into(),
+        shadow: iced::Shadow { color: with_alpha(Color::BLACK, 0.4), offset: iced::Vector::new(0.0, 6.0), blur_radius: 20.0 },
     }
 }
 
-pub fn base_style_gradient(from: Color, to: Color, angle_deg: f32) -> impl Fn(&iced::Theme) -> container::Style {
-    use iced::gradient::{Gradient, Linear};
-    let angle = iced::Radians(angle_deg.to_radians());
-    let gradient = Linear::new(angle)
-        .add_stop(0.0, from)
-        .add_stop(1.0, to);
-    move |_: &iced::Theme| container::Style {
-        background: Some(iced::Background::Gradient(Gradient::Linear(gradient))),
-        ..Default::default()
-    }
-}
-
-/// Frame around the album cover: a hairline border just outside the image
-/// and a soft shadow underneath, rounded like the (pre-rounded) cover.
-pub fn cover_frame(radius: f32) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_: &iced::Theme| container::Style {
-        border: Border { color: with_alpha(text(), 0.18), width: 1.5, radius: radius.into() },
-        shadow: iced::Shadow {
-            color: Color { a: 0.35, ..Color::BLACK },
-            offset: iced::Vector::new(0.0, 4.0),
-            blur_radius: 16.0,
+pub fn slider(_: &iced::Theme, status: iced::widget::slider::Status) -> iced::widget::slider::Style {
+    use iced::widget::slider::{Handle, HandleShape, Rail, Status, Style};
+    let active = !matches!(status, Status::Active);
+    Style {
+        rail: Rail {
+            backgrounds: (if active { accent() } else { text() }.into(), tint(0.18).into()),
+            width: 4.0,
+            border: rounded(2.0),
         },
+        handle: Handle {
+            shape: HandleShape::Circle { radius: if active { 6.0 } else { 5.0 } },
+            background: text().into(),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
+pub fn toggler(_: &iced::Theme, status: iced::widget::toggler::Status) -> iced::widget::toggler::Style {
+    use iced::widget::toggler::Status;
+    let is_on = match status {
+        Status::Active { is_toggled } | Status::Hovered { is_toggled } | Status::Disabled { is_toggled } => is_toggled,
+    };
+    iced::widget::toggler::Style {
+        background: if is_on { accent() } else { tint(0.18) }.into(),
+        background_border_width: 0.0,
+        background_border_color: Color::TRANSPARENT,
+        foreground: if is_on { on(accent()) } else { text() }.into(),
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+        text_color: None,
+        border_radius: None,
+        padding_ratio: 0.14,
+    }
+}
+
+pub fn checkbox(_: &iced::Theme, status: iced::widget::checkbox::Status) -> iced::widget::checkbox::Style {
+    use iced::widget::checkbox::Status;
+    let is_on = match status {
+        Status::Active { is_checked } | Status::Hovered { is_checked } | Status::Disabled { is_checked } => is_checked,
+    };
+    iced::widget::checkbox::Style {
+        background: if is_on { accent() } else { tint(0.08) }.into(),
+        icon_color: on(accent()),
+        border: Border { color: tint(if is_on { 0.0 } else { 0.25 }), width: 1.0, radius: 4.0.into() },
+        text_color: Some(text()),
+    }
+}
+
+/// Thin scrollbars that only show up under the pointer.
+pub fn scrollbar(t: &iced::Theme, status: iced::widget::scrollable::Status) -> iced::widget::scrollable::Style {
+    use iced::widget::scrollable::{default, Rail, Scroller, Status};
+    let strength = match status {
+        Status::Active { .. } => 0.0,
+        Status::Hovered { .. } => 0.22,
+        Status::Dragged { .. } => 0.4,
+    };
+    let rail = Rail { background: None, border: rounded(3.0), scroller: Scroller { background: tint(strength).into(), border: rounded(3.0) } };
+    iced::widget::scrollable::Style { container: container::Style::default(), vertical_rail: rail, horizontal_rail: rail, gap: None, ..default(t, status) }
+}
+
+/// The corner of the app that says what a control does.
+pub fn hint(_: &iced::Theme) -> container::Style {
+    container::Style {
+        text_color: Some(text()),
+        background: Some(lerp_color(surface0(), base(), 0.2).into()),
+        border: Border { color: tint(0.12), width: 1.0, radius: 6.0.into() },
         ..Default::default()
     }
 }
+
+/// Tests that change the theme take turns.
+#[cfg(test)]
+pub static TESTS: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -607,5 +731,21 @@ mod tests {
         }
         assert!(super::parse_hex_str("#11111b").is_some());
         assert!(super::parse_hex_str("fff").is_some());
+    }
+
+    #[test]
+    fn every_theme_is_readable() {
+        let _one = super::TESTS.lock();
+        for name in super::AVAILABLE_PRESETS {
+            super::set_manual_preset(name);
+            let contrast = |a, b| (super::luminance(a) - super::luminance(b)).abs();
+            assert!(contrast(super::text(), super::base()) > 0.4, "{name}: text on the background");
+            assert!(super::contrast(super::subtext(), super::mantle()) > 4.5, "{name}: quiet text on a panel");
+            assert!(contrast(super::on(super::accent()), super::accent()) > 0.3, "{name}: text on the accent");
+            // A cover's colour is adjusted until it can be read here too.
+            for c in [iced::Color::BLACK, iced::Color::WHITE, iced::Color::from_rgb(0.2, 0.1, 0.5)] {
+                assert!(contrast(super::readable(c), super::mantle()) > 0.25, "{name}: accent from a cover");
+            }
+        }
     }
 }

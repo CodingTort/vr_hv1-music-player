@@ -6,7 +6,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, Mo
 use ratatui::layout::{Position, Rect};
 
 use crate::app::{App, Input, Items, Modal, Nav, Pane, PlaylistPrompt, Settings, TAG_FIELDS};
-use crate::lyrics::Lyrics;
+use crate::lyrics::Want;
 
 pub fn on_key(app: &mut App, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -38,12 +38,14 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('r') => app.toggle_repeat(),
         KeyCode::Char('l') | KeyCode::Char('f') => app.toggle_like(),
         KeyCode::Char('k') => app.toggle_lyrics(),
-        KeyCode::Char('j') => app.toggle_romaji(),
-        KeyCode::Char('g') => app.toggle_furigana(),
+        KeyCode::Char('j') => app.toggle_extra(Want::Pronunciation),
+        KeyCode::Char('g') => app.toggle_extra(Want::Translation),
+        KeyCode::Char('G') => app.toggle_extra(if app.song_lang() == Some("zh") { Want::PinyinAbove } else { Want::Furigana }),
         KeyCode::Char('[') => app.set_lyrics_offset(app.lyrics_offset - 0.5),
         KeyCode::Char(']') => app.set_lyrics_offset(app.lyrics_offset + 0.5),
         KeyCode::Char('0') => app.set_lyrics_offset(0.0),
-        KeyCode::Char('v') => app.show_spectrum = !app.show_spectrum,
+        KeyCode::Char('v') => app.toggle_video(),
+        KeyCode::Char('B') => app.show_spectrum = !app.show_spectrum,
         KeyCode::Char('t') => app.now_view = !app.now_view,
         KeyCode::Char('o') => app.toggle_output(),
         KeyCode::Char('O') => app.open_phone_dialog(),
@@ -184,20 +186,11 @@ fn move_in_pane(app: &mut App, delta: isize) {
 }
 
 fn shown_lines(app: &App) -> Option<Vec<crate::lyrics::LyricLine>> {
-    let track = app.current_track()?;
-    match app.shown_lyrics(track).0? {
-        Lyrics::Synced(l) => Some(l.clone()),
-        Lyrics::Plain(l) => Some(l.clone()),
-        _ => None,
-    }
+    app.shown_lines().map(|(l, _)| l.to_vec())
 }
 
 fn synced_lines(app: &App) -> Option<Vec<crate::lyrics::LyricLine>> {
-    let track = app.current_track()?;
-    match app.shown_lyrics(track).0? {
-        Lyrics::Synced(l) => Some(l.clone()),
-        _ => None,
-    }
+    app.shown_lines().filter(|(_, synced)| *synced).map(|(l, _)| l.to_vec())
 }
 
 fn seek_selected_line(app: &mut App) {

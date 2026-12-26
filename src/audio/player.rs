@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +16,8 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time as SymphoniaTime;
 use tokio::sync::mpsc;
+
+use crate::clock::Clock;
 
 const OUTPUT_RATE: u32 = 48000;
 const OUTPUT_CHANNELS: u16 = 2;
@@ -53,6 +55,8 @@ pub enum AudioEvent {
 pub struct AudioPlayer {
     pub cmd_tx: mpsc::UnboundedSender<AudioCommand>,
     pub viz_buf: Arc<Mutex<VecDeque<f32>>>,
+    /// The position being heard, for anything that follows the song.
+    pub clock: Arc<Clock>,
     event_rx: Option<mpsc::UnboundedReceiver<AudioEvent>>,
 }
 
@@ -62,17 +66,32 @@ impl AudioPlayer {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let viz_buf: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
 
-        let viz = viz_buf.clone();
-        std::thread::spawn(move || audio_thread(cmd_rx, event_tx, viz));
+        let clock = Arc::new(Clock::default());
+
+        let (viz, time) = (viz_buf.clone(), clock.clone());
+        std::thread::spawn(move || audio_thread(cmd_rx, event_tx, viz, time));
 
         AudioPlayer {
             cmd_tx,
             viz_buf,
+            clock,
             event_rx: Some(event_rx),
         }
     }
 
     pub fn send(&self, cmd: AudioCommand) {
+        // The clock moves at once, so nothing that follows it lags behind.
+        match &cmd {
+            AudioCommand::Play(_) => self.clock.start(),
+            AudioCommand::Seek(to) => self.clock.jump(*to),
+            AudioCommand::Pause => self.clock.set_playing(false),
+            AudioCommand::Resume => self.clock.set_playing(true),
+            AudioCommand::Stop => {
+                self.clock.set_playing(false);
+                self.clock.jump(Duration::ZERO);
+            }
+            AudioCommand::SetVolume(_) => {}
+        }
         let _ = self.cmd_tx.send(cmd);
     }
 
@@ -89,12 +108,13 @@ fn audio_thread(
     mut cmd_rx: mpsc::UnboundedReceiver<AudioCommand>,
     event_tx: mpsc::UnboundedSender<AudioEvent>,
     viz_buf: Arc<Mutex<VecDeque<f32>>>,
+    clock: Arc<Clock>,
 ) {
     let host = cpal::default_host();
     let device = match host.default_output_device() {
         Some(d) => d,
         None => {
-            let _ = event_tx.send(AudioEvent::Error("Nenhum dispositivo de áudio".into()));
+            let _ = event_tx.send(AudioEvent::Error("No audio device found".into()));
             return;
         }
     };
@@ -116,21 +136,18 @@ fn audio_thread(
 
     // Compartilhados entre fill_output e o loop de comandos
     let paused: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
-    let shared_vol: Arc<Mutex<f32>> = Arc::new(Mutex::new(0.8));
+    let shared_vol: Arc<AtomicU32> = Arc::new(AtomicU32::new(0.8f32.to_bits()));
+    let mut output = Output { pcm: pcm.clone(), paused: paused.clone(), volume: shared_vol.clone(), gain: None, viz: viz_buf.clone() };
 
-    let pcm_cb = pcm.clone();
-    let paused_cb = paused.clone();
     let err_fn = |e| eprintln!("Erro stream: {e}");
 
     let stream = match sample_format {
         SampleFormat::I16 => {
-            let pcm2 = pcm.clone();
-            let paused2 = paused.clone();
             device.build_output_stream(
                 &stream_config,
                 move |data: &mut [i16], _| {
                     let mut tmp = vec![0f32; data.len()];
-                    fill_output(&mut tmp, &pcm2, &paused2);
+                    output.fill(&mut tmp);
                     for (d, s) in data.iter_mut().zip(tmp.iter()) {
                         *d = cpal::Sample::from_sample(*s);
                     }
@@ -141,7 +158,7 @@ fn audio_thread(
         }
         _ => device.build_output_stream(
             &stream_config,
-            move |data: &mut [f32], _| fill_output(data, &pcm_cb, &paused_cb),
+            move |data: &mut [f32], _| output.fill(data),
             err_fn,
             None,
         ),
@@ -194,13 +211,13 @@ fn audio_thread(
                 }
 
                 Some(AudioCommand::SetVolume(v)) => {
-                    *shared_vol.lock().unwrap() = v.clamp(0.0, 1.0);
+                    shared_vol.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
                 }
 
                 Some(AudioCommand::Seek(pos)) => {
                     if let Some(path) = current_path.clone() {
                         cancel.store(true, Ordering::SeqCst);
-                        paused.store(false, Ordering::SeqCst);
+                        // A paused song stays paused at its new position.
                         pcm.lock().unwrap().clear();
 
                         let new_cancel = Arc::new(AtomicBool::new(false));
@@ -208,12 +225,11 @@ fn audio_thread(
 
                         let pcm2 = pcm.clone();
                         let tx = event_tx.clone();
-                        let vol = shared_vol.clone();
                         let flag = new_cancel;
-                        let viz = viz_buf.clone();
+                        let time = clock.clone();
 
                         tokio::task::spawn_blocking(move || {
-                            match decode_file(&path, pcm2, tx.clone(), vol, flag, viz, Some(pos)) {
+                            match decode_file(&path, pcm2, tx.clone(), flag, &time, Some(pos)) {
                                 Ok(true) => {
                                     let _ = tx.send(AudioEvent::TrackEnded);
                                 }
@@ -239,12 +255,11 @@ fn audio_thread(
 
                     let pcm2 = pcm.clone();
                     let tx = event_tx.clone();
-                    let vol = shared_vol.clone();
                     let flag = new_cancel;
-                    let viz = viz_buf.clone();
+                    let time = clock.clone();
 
                     tokio::task::spawn_blocking(move || {
-                        match decode_file(&path, pcm2, tx.clone(), vol, flag, viz, None) {
+                        match decode_file(&path, pcm2, tx.clone(), flag, &time, None) {
                             Ok(true) => {
                                 let _ = tx.send(AudioEvent::TrackEnded);
                             }
@@ -260,16 +275,48 @@ fn audio_thread(
     });
 }
 
-fn fill_output(output: &mut [f32], pcm: &Arc<Mutex<VecDeque<f32>>>, paused: &Arc<AtomicBool>) {
-    if paused.load(Ordering::SeqCst) {
-        for s in output.iter_mut() {
-            *s = 0.0;
+/// What the sound device pulls from. Volume and the visualiser are applied
+/// here, on the samples being heard, not a second earlier when they are
+/// decoded: the slider answers at once and the bars move with the beat.
+struct Output {
+    pcm: Arc<Mutex<VecDeque<f32>>>,
+    paused: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>,
+    /// Glides to `volume`, so changing it doesn't click.
+    gain: Option<f32>,
+    viz: Arc<Mutex<VecDeque<f32>>>,
+}
+
+impl Output {
+    fn fill(&mut self, output: &mut [f32]) {
+        if self.paused.load(Ordering::SeqCst) {
+            output.fill(0.0);
+            return;
         }
-        return;
-    }
-    let mut buf = pcm.lock().unwrap();
-    for sample in output.iter_mut() {
-        *sample = buf.pop_front().unwrap_or(0.0);
+        let n = {
+            let mut buf = self.pcm.lock().unwrap();
+            let n = buf.len().min(output.len());
+            for (o, s) in output.iter_mut().zip(buf.drain(..n)) {
+                *o = s;
+            }
+            n
+        };
+        output[n..].fill(0.0);
+        // Never wait for the visualiser here: a skipped block isn't visible.
+        if let Ok(mut viz) = self.viz.try_lock() {
+            viz.extend(output[..n].chunks(2).map(|c| (c[0] + c.get(1).copied().unwrap_or(c[0])) * 0.5));
+            let extra = viz.len().saturating_sub(VIZ_BUF_CAP);
+            viz.drain(..extra);
+        }
+        let target = f32::from_bits(self.volume.load(Ordering::Relaxed));
+        let mut gain = self.gain.unwrap_or(target);
+        for frame in output.chunks_mut(OUTPUT_CHANNELS as usize) {
+            gain += (target - gain) * 0.002;
+            for s in frame {
+                *s *= gain;
+            }
+        }
+        self.gain = Some(gain);
     }
 }
 
@@ -282,9 +329,8 @@ fn decode_file(
     path: &PathBuf,
     pcm: Arc<Mutex<VecDeque<f32>>>,
     event_tx: mpsc::UnboundedSender<AudioEvent>,
-    volume: Arc<Mutex<f32>>,
     cancel: Arc<AtomicBool>,
-    viz_buf: Arc<Mutex<VecDeque<f32>>>,
+    clock: &Clock,
     seek_to: Option<Duration>,
 ) -> Result<bool> {
     let file = std::fs::File::open(path)?;
@@ -335,10 +381,12 @@ fn decode_file(
     // audio waits in `pcm` (`pending` frames). At most every 100 ms: fine-
     // grained enough for synced lyrics to switch lines on time, without one
     // event per packet (~38/s for MP3).
+    let epoch = clock.epoch();
     let mut next_emit = Duration::ZERO;
     let mut report = |decoded: u64, pending: u64| {
         let heard = decoded.saturating_sub(pending);
         let position = Duration::from_secs_f64(heard as f64 / OUTPUT_RATE as f64);
+        clock.report(epoch, position, duration);
         if position >= next_emit {
             let _ = event_tx.send(AudioEvent::Progress { position, duration });
             next_emit = position + Duration::from_millis(100);
@@ -397,17 +445,14 @@ fn decode_file(
         conv.copy_interleaved_ref(decoded);
         let raw = conv.samples();
 
-        // Lê volume atual (pode ter mudado desde o último packet)
-        let vol = *volume.lock().unwrap();
-
         let stereo: Vec<f32> = match n_channels {
-            1 => raw.iter().flat_map(|&s| [s * vol, s * vol]).collect(),
-            2 => raw.iter().map(|&s| s * vol).collect(),
+            1 => raw.iter().flat_map(|&s| [s, s]).collect(),
+            2 => raw.to_vec(),
             n => raw
                 .chunks(n)
                 .flat_map(|ch| {
-                    let l = ch.first().copied().unwrap_or(0.0) * vol;
-                    let r = ch.get(1).copied().unwrap_or(0.0) * vol;
+                    let l = ch.first().copied().unwrap_or(0.0);
+                    let r = ch.get(1).copied().unwrap_or(0.0);
                     [l, r]
                 })
                 .collect(),
@@ -419,18 +464,6 @@ fn decode_file(
             stereo
         };
 
-        // Downmix to mono for spectrum visualizer
-        {
-            let mut vb = viz_buf.lock().unwrap();
-            for ch in samples.chunks(2) {
-                let mono = (ch[0] + ch.get(1).copied().unwrap_or(ch[0])) * 0.5;
-                vb.push_back(mono);
-            }
-            while vb.len() > VIZ_BUF_CAP {
-                vb.pop_front();
-            }
-        }
-
         sample_count += samples.len() as u64 / 2;
         // This packet is counted but not queued yet.
         report(sample_count, (pcm.lock().unwrap().len() + samples.len()) as u64 / 2);
@@ -439,10 +472,12 @@ fn decode_file(
             if cancel.load(Ordering::SeqCst) {
                 return Ok(false);
             }
-            if pcm.lock().unwrap().len() < OUTPUT_RATE as usize * 2 {
+            let pending = pcm.lock().unwrap().len();
+            if pending < OUTPUT_RATE as usize * 2 {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            report(sample_count, (pending + samples.len()) as u64 / 2);
+            std::thread::sleep(Duration::from_millis(10));
         }
 
         pcm.lock().unwrap().extend(samples);

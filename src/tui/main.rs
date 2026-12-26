@@ -8,7 +8,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
-use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use ratatui::crossterm::{execute, queue};
 
 // The GUI's modules, shared as they are. Not every function in them is used
 // here, which is expected.
@@ -18,6 +19,9 @@ mod audio;
 #[allow(dead_code, unused_imports)]
 #[path = "../bot_exchange.rs"]
 mod bot_exchange;
+#[allow(dead_code)]
+#[path = "../clock.rs"]
+mod clock;
 #[allow(dead_code)]
 #[path = "../config.rs"]
 mod config;
@@ -30,6 +34,9 @@ mod deleted;
 #[allow(dead_code, unused_imports)]
 #[path = "../library/mod.rs"]
 mod library;
+#[allow(dead_code)]
+#[path = "../lang.rs"]
+mod lang;
 #[allow(dead_code)]
 #[path = "../locale.rs"]
 mod locale;
@@ -48,6 +55,9 @@ mod state;
 #[allow(dead_code)]
 #[path = "../ui/theme.rs"]
 mod theme;
+#[allow(dead_code)]
+#[path = "../video.rs"]
+mod video;
 #[allow(dead_code)]
 #[path = "../youtube.rs"]
 mod youtube;
@@ -93,10 +103,18 @@ fn main() -> io::Result<()> {
         }
     }
 
+    // Hands the memory that covers were unpacked in back, as in the desktop app.
+    // SAFETY: only sets a number, before there are other threads.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+    }
+
     config::load();
     locale::load();
     persist::init();
     deleted::purge_expired();
+    state::migrate();
     let cfg = config::get();
     theme::reload_with_mode(&cfg.theme_mode, &cfg.theme_preset);
 
@@ -157,10 +175,13 @@ fn main() -> io::Result<()> {
             app.sync_phone();
             app.tick();
 
+            // In one piece, on terminals that know how: no half-drawn frames.
+            queue!(io::stdout(), BeginSynchronizedUpdate)?;
             terminal.draw(|f| view::draw(f, &mut app))?;
+            execute!(io::stdout(), EndSynchronizedUpdate)?;
 
-            // ~30 frames a second while there's input to wait for.
-            if event::poll(Duration::from_millis(33))? {
+            // Input is handled at once; else only as often as things move.
+            if event::poll(app.after_draw())? {
                 match event::read()? {
                     Event::Key(key) if key.kind != KeyEventKind::Release => input::on_key(&mut app, key),
                     Event::Mouse(m) => input::on_mouse(&mut app, m),
@@ -175,6 +196,7 @@ fn main() -> io::Result<()> {
     ratatui::restore();
     restore_stderr(stderr);
     app.player.send(audio::AudioCommand::Stop);
+    persist::flush();
     result
 }
 

@@ -39,6 +39,6 @@ desktop app's modules with `#[path]`, so a change there is compiled into both pr
 ## Code layout
 
 See [Project layout](README.md#project-layout) in the README. In short: `lyrics.rs` holds lyric lookup
-and Japanese text handling, `ui/components/lyrics.rs` is the lyrics widget, `youtube.rs` drives yt-dlp,
+and Japanese text handling, `lang.rs` the other languages and translation, `ui/widgets/lyrics.rs` is the lyrics widget, `youtube.rs` drives yt-dlp,
 and `app.rs` ties the application together. The terminal client lives in `src/tui/`; its phone player
 is `phone.rs` (server) and `phone.html` (page).

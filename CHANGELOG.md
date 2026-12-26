@@ -4,18 +4,55 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.0.0] - 2026-12-26
 
 ### Added
 
-- **Discord bot playlist exchange** with [YoutubeMusicDiscordBot](https://github.com/CodingTort/YoutubeMusicDiscordBot):
-  send a playlist to the bot's queue (desktop: **Bot** button next to a playlist's export icon; terminal:
-  `b`) and bring the bot's queue back as a playlist (desktop: **Bot** next to the playlist import icon;
-  terminal: `I`), reading and writing its `data/playlist_cache.json`. Songs are matched by YouTube id;
-  local files without one are skipped on export, and songs missing from the library are downloaded on
-  import. The bot's data folder is `bot_data_dir` in `config.toml` (default
-  `~/src/YoutubeMusicDiscordBot/data`) and is editable in Settings / the terminal settings (`Bot data folder`).
-  The bot fork adds matching `/exportqueue` and `/importqueue` commands for the same `youtube_id,title,artist` CSV.
+- **Videos**: switch between a song and its music video (`v`, or **Song | Video** on the Now Playing page)
+  without a gap. The sound stays the song's own file; the picture is streamed from YouTube in step with it, and
+  nothing is saved. Choose the quality from 144p up to what the video has, or leave it on Auto. Full screen with
+  `F11`. In the terminal client, `v` plays the video in the terminal.
+- **Lyrics in every language**: each line can show how it is pronounced and what it means underneath (`j` and
+  `g`). Translation into 111 languages; pronunciation for Japanese, Chinese, Korean, Russian, Ukrainian,
+  Belarusian, Bulgarian, Serbian, Macedonian, Greek, Georgian, Armenian, Arabic, Persian, Urdu, Hebrew, Yiddish,
+  Amharic and the languages of India. Right-to-left lyrics run from the right.
+- **Chinese pinyin** with tone marks, read by the phrase (音樂 *yīn yuè*, 快樂 *kuài lè*) in traditional and
+  simplified characters, under the line or above the characters.
+- Reading dictionaries and fonts are **downloaded only for languages that are in your library**, and can be
+  removed in the settings.
+- Lyrics can also come from the **captions of the song's video**.
+- **Home page**, pages for artists, albums and genres, a **queue** (`u`) with **Play next** and **Add to queue**,
+  and a Now Playing page.
+- **A lot more to customise**, live: accent colour (also from the playing cover), seven new themes, font, size of
+  everything, compact lists, the sidebar as icons or hidden, the player bar on top or at the bottom, the side
+  of the lyrics, their size and alignment, the progress bar, the Home page's rows.
+- **Discord bot playlist exchange** with YoutubeMusicDiscordBot: send a playlist to the bot's queue (right-click a
+  playlist; terminal: `b`) and bring the bot's queue back as a playlist (the **⋯** next to **Playlists**; terminal:
+  `I`), reading and writing its `data/playlist_cache.json`. Songs are matched by YouTube id; local files without
+  one are skipped, and songs missing from the library are downloaded. The bot's data folder is `bot_data_dir`.
+
+### Changed
+
+- **A new look** for the desktop app. Your theme, background, playlists, likes and other settings carry over.
+- **Changed keys**: in the desktop app, `v` is the video and `b` the visualiser; new are `m` (mute), `g`
+  (translation), `j` (pronunciation) and `u` (up next). In the terminal client, `v` is the video, `B` the
+  visualiser, `g` the translation and `G` the furigana.
+- The interface font and the icons are **built in**: UDEV Gothic NF and JetBrainsMono Nerd Font aren't needed
+  any more.
+- **Lighter**: with the visualiser and lyrics showing, 3% of a processor core instead of 5%, and 1–2% with
+  just the song list. After playing through 23 songs it uses 165 MB of memory instead of 240 (measured on the
+  same laptop).
+- **More accurate romaji and furigana**: some 50 words that the dictionary reads differently from how they are
+  sung, spaces where people put them (*yume da*, *genki na ko*), quotation marks and brackets in their place,
+  words in katakana that belong in hiragana, and small っ kept with its word.
+- The order of a song list is remembered.
+
+### Fixed
+
+- **Wrong YouTube link for some songs**: when a song's description contained links to other videos, one of those
+  was taken for the song's own. Playlist files exported with 1.4.0 or earlier can therefore contain a wrong
+  song: export them again.
+- Changing the cover of the playing song shows at once.
 
 ## [1.4.0] - 2026-12-21
 
@@ -191,6 +228,7 @@ The first release of this fork, based on [lavanda](https://github.com/sheep-farm
 - Lyrics uploads with a translation woven in highlighted the translation.
 - Leftover `notify-send` processes piled up.
 
+[2.0.0]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v2.0.0
 [1.4.0]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v1.4.0
 [1.3.1]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v1.3.1
 [1.3.0]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v1.3.0

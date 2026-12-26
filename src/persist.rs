@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 static DB: std::sync::OnceLock<Mutex<Db>> = std::sync::OnceLock::new();
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TableColumn {
     TrackNumber,
     Title,
@@ -47,7 +48,7 @@ impl TableColumn {
             TableColumn::DiscNumber => "Disc",
             TableColumn::Duration => "Duration",
             TableColumn::Plays => "Plays",
-            TableColumn::DatePlayed => "Date Played",
+            TableColumn::DatePlayed => "Last played",
         }
     }
 }
@@ -77,6 +78,11 @@ pub struct Db {
     pub hidden_artists_albums: Vec<(String, bool)>,
     #[serde(default = "default_columns")]
     pub table_columns: Vec<TableColumn>,
+    /// The order chosen for each page (true: ascending).
+    #[serde(default)]
+    pub sorts: HashMap<String, (TableColumn, bool)>,
+    #[serde(default)]
+    pub group_by_album: bool,
     /// Seconds to delay each song's synced lyrics by (negative = sooner).
     #[serde(default)]
     pub lyrics_offsets: HashMap<PathBuf, f32>,
@@ -91,6 +97,8 @@ impl Default for Db {
             recently_played: Vec::new(),
             hidden_artists_albums: Vec::new(),
             table_columns: default_columns(),
+            sorts: HashMap::new(),
+            group_by_album: false,
             lyrics_offsets: HashMap::new(),
         }
     }
@@ -119,29 +127,72 @@ impl Db {
         }
         db
     }
+}
 
-    fn save(&self) {
-        let path = db_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            std::fs::write(path, json).ok();
+/// Writes a file in full or not at all: a crash or power cut in the middle
+/// leaves the old version, never half of the new one.
+pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_data()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Set while the library data has changes not on disk yet.
+static UNSAVED: AtomicBool = AtomicBool::new(false);
+/// Settings and window state waiting to be written.
+static WAITING: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// Saves what is unsaved. Called when quitting; otherwise a background
+/// thread does it shortly after a change, so the window never waits for the
+/// disk, not even while a slider is dragged.
+pub fn flush() {
+    let mut files = std::mem::take(&mut *WAITING.lock().unwrap());
+    if UNSAVED.swap(false, Ordering::SeqCst) {
+        if let Ok(json) = serde_json::to_string_pretty(&*db().lock().unwrap()) {
+            files.push((db_path(), json));
         }
     }
+    for (path, text) in files {
+        if let Err(e) = write_atomic(&path, &text) {
+            eprintln!("lavanda: could not save {}: {e}", path.display());
+        }
+    }
+}
+
+/// Writes a file soon; only the newest text if this is called repeatedly.
+pub fn write_later(path: PathBuf, text: String) {
+    let mut waiting = WAITING.lock().unwrap();
+    waiting.retain(|(p, _)| *p != path);
+    waiting.push((path, text));
+    drop(waiting);
+    save_soon();
+}
+
+fn save_soon() {
+    static WAKE: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+    let wake = WAKE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while rx.recv().is_ok() {
+                // Several changes in a row are one write.
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                while rx.try_recv().is_ok() {}
+                flush();
+            }
+        });
+        tx
+    });
+    let _ = wake.send(());
 }
 
 fn db() -> &'static Mutex<Db> {
     DB.get_or_init(|| Mutex::new(Db::load()))
-}
-
-pub fn save_config(cfg: &crate::config::Config) -> std::io::Result<()> {
-    let path = crate::config::config_path();
-    let toml_str = toml::to_string_pretty(cfg).unwrap_or_default();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, toml_str)
 }
 
 pub fn init() {
@@ -159,12 +210,13 @@ pub fn write<F, R>(f: F) -> R
 where
     F: FnOnce(&mut Db) -> R,
 {
-    let mut guard = db().lock().unwrap();
-    let res = f(&mut guard);
-    guard.save();
+    let res = f(&mut db().lock().unwrap());
+    UNSAVED.store(true, Ordering::SeqCst);
+    save_soon();
     res
 }
 
+#[allow(dead_code)] // only the terminal client uses it
 pub fn toggle_favorite(path: PathBuf) -> bool {
     write(|db| {
         if db.favorites.contains(&path) {
@@ -210,6 +262,7 @@ pub fn add_to_recently_played(path: PathBuf) {
     });
 }
 
+#[allow(dead_code)] // only the terminal client uses it
 pub fn create_playlist(name: String) {
     write(|db| {
         db.playlists.entry(name).or_default();
@@ -262,4 +315,20 @@ pub fn forget(paths: &[PathBuf]) {
         db.recently_played.retain(|(p, _)| !set.contains(p));
         db.lyrics_offsets.retain(|p, _| !set.contains(p));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn files_are_replaced_whole() {
+        let dir = std::env::temp_dir().join(format!("player-persist-{}", std::process::id()));
+        let path = dir.join("a.toml");
+        super::write_atomic(&path, "old").unwrap();
+        super::write_later(path.clone(), "newer".into());
+        super::write_later(path.clone(), "newest".into());
+        super::flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "newest");
+        assert!(!path.with_extension("tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
