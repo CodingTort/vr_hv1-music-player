@@ -28,7 +28,7 @@
 <main>
   <img src="icon.png" alt="">
   <h1>vr_hv1's Music Player</h1>
-  <p>Enter the code shown in the terminal player<br>(press <b>o</b> there to see it).</p>
+  <p>Enter the code your computer shows:<br>in the player's <b>Settings</b> under <b>Phone</b>,<br>or in the terminal player after pressing <b>O</b>.</p>
   <form action="pair" method="get" autocomplete="off">
     <input name="code" inputmode="numeric" pattern="[0-9 ]*" maxlength="7" autocomplete="one-time-code" autofocus required aria-label="Code">
     <button type="submit">Connect</button>
@@ -39,7 +39,7 @@
   const q = new URLSearchParams(location.search);
   const msg = document.getElementById("msg");
   if (q.has("wrong")) msg.textContent = "That code isn't right. Try again.";
-  if (q.has("expired")) msg.textContent = "That code has expired. Press O (capital) in the terminal player for a new one.";
+  if (q.has("expired")) msg.textContent = "That code has expired. Your computer shows a new one when you open the page there again.";
 </script>
 </body>
 </html>

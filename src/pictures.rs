@@ -2,16 +2,16 @@
 //! their YouTube channel, and the album covers of the music catalogue. Each
 //! is fetched when a card that needs it comes into view, and kept on disk.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 use crate::catalog::fit;
 use crate::lyrics::normalize;
+use crate::system::async_command;
 
 /// After this long an artist may have another picture.
 const MONTH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -25,7 +25,7 @@ pub enum Picture {
 }
 
 pub fn dir() -> PathBuf {
-    crate::config::expand_tilde("~/.cache/lavanda/pictures")
+    crate::system::cache_dir().join("pictures")
 }
 
 impl Picture {
@@ -63,13 +63,52 @@ impl Picture {
     }
 }
 
+// ── Pictures of one's own ─────────────────────────────────────────────────────
+
+/// Where the pictures are kept that somebody chose for a playlist, an artist
+/// or an album.
+pub fn own_dir() -> PathBuf {
+    crate::system::data_dir().join("pictures")
+}
+
+/// What a playlist's picture is kept under. (For the others see
+/// `Page::pictured`.)
+pub fn of_playlist(name: &str) -> String {
+    format!("playlist/{name}")
+}
+
+pub fn own(what: &str) -> Option<PathBuf> {
+    crate::persist::get(|db| db.own_pictures.get(what).map(|f| own_dir().join(f))).filter(|f| f.is_file())
+}
+
+/// Takes a copy of the picture `from`, or goes back to the usual one.
+pub fn choose(what: String, from: Option<&Path>) -> Result<(), String> {
+    let new = from.map(|path| {
+        let px = image::open(path).map_err(|e| e.to_string())?.resize_to_fill(640, 640, image::imageops::FilterType::Triangle).to_rgb8();
+        // A new name each time, as pictures are remembered by their file.
+        let name = format!("{:016x}.jpg", rand::random::<u64>());
+        std::fs::create_dir_all(own_dir()).map_err(|e| e.to_string())?;
+        px.save(own_dir().join(&name)).map_err(|e| e.to_string())?;
+        Ok::<_, String>(name)
+    });
+    let new = new.transpose()?;
+    let old = crate::persist::write(|db| match new {
+        Some(name) => db.own_pictures.insert(what, name),
+        None => db.own_pictures.remove(&what),
+    });
+    if let Some(old) = old {
+        let _ = std::fs::remove_file(own_dir().join(old));
+    }
+    Ok(())
+}
+
 async fn download(link: &str) -> Result<Vec<u8>, String> {
     static A_FEW: Semaphore = Semaphore::const_new(4);
     let _turn = A_FEW.acquire().await;
     if !link.starts_with("https://") {
         return Err(format!("not a link to a picture: {link}"));
     }
-    let mut curl = Command::new("curl");
+    let mut curl = async_command("curl");
     curl.args(["--silent", "--show-error", "--fail", "--proto", "=https", "--max-time", "20", "--max-filesize", "5000000"]).arg(link);
     let out = curl.stdin(Stdio::null()).kill_on_drop(true).output().await.map_err(|e| format!("could not run curl: {e}"))?;
     if !out.status.success() {
@@ -100,12 +139,12 @@ async fn channel_picture(artist: &str) -> Result<Option<String>, String> {
     static TWO: Semaphore = Semaphore::const_new(2);
     let _turn = TWO.acquire().await;
     let cfg = crate::config::get();
-    if let Some(e) = crate::youtube::preflight(&cfg) {
+    if let Some(e) = crate::youtube::preflight() {
         return Err(e);
     }
     // (sp: only channels)
-    let search = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAg%3D%3D", crate::app::url_encode(artist));
-    let mut yt = Command::new(&cfg.yt_dlp_path);
+    let search = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAg%3D%3D", crate::system::url_encode(artist));
+    let mut yt = async_command(&cfg.yt_dlp_path);
     yt.args(["--no-warnings", "--ignore-config", "--flat-playlist", "-J", "--playlist-items", "1-8"]).arg(search);
     let out = tokio::time::timeout(Duration::from_secs(60), yt.stdin(Stdio::null()).kill_on_drop(true).output());
     let out = out.await.map_err(|_| "YouTube took too long".to_string())?.map_err(|e| format!("could not run yt-dlp: {e}"))?;

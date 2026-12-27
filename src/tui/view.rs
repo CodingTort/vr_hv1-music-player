@@ -13,6 +13,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::{fmt_time, App, Group, Items, Modal, Output, Pane, Video, TAG_FIELDS};
 use crate::audio::PlaybackState;
 use crate::lyrics::{LyricLine, Lyrics, Ruby};
+use crate::queue::Repeat;
 
 /// Below this width, one pane at a time.
 pub const NARROW: u16 = 100;
@@ -222,8 +223,14 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect, p: Pal) {
 fn draw_footer(f: &mut Frame, app: &App, area: Rect, p: Pal) {
     let hints: Vec<(&str, &str)> = match &app.modal {
         Some(Modal::YouTube(d)) if d.typing => vec![("enter", "search"), ("↓", "results"), ("esc", "close")],
-        Some(Modal::YouTube(d)) if d.list_title.is_some() => vec![("enter", "download"), ("A", "download all"), ("/", "new search"), ("esc", "close")],
-        Some(Modal::YouTube(_)) => vec![("enter", "download"), ("/", "new search"), ("esc", "close")],
+        Some(Modal::YouTube(d)) if d.list_title.is_some() => vec![("p", "play"), ("enter", "download"), ("A", "download all"), ("/", "new search"), ("esc", "close")],
+        Some(Modal::Listening(..)) => vec![("←→", "period"), ("esc", "close")],
+        Some(Modal::Releases(_)) => vec![("enter", "songs"), ("esc", "close")],
+        Some(Modal::Lyrics(d)) if d.typing => vec![("enter", "search"), ("↓", "list"), ("paste", "your own"), ("esc", "close")],
+        Some(Modal::Lyrics(_)) => vec![("enter", "take these"), ("/", "new search"), ("r", "choose automatically again"), ("paste", "your own"), ("esc", "close")],
+        Some(Modal::YouTube(d)) if d.wanted.is_some() => vec![("p", "play"), ("enter", "add to your music"), ("x", "take off the list"), ("/", "new search"), ("esc", "close")],
+        Some(Modal::YouTube(d)) if d.release => vec![("p", "play from here"), ("enter", "download"), ("/", "new search"), ("esc", "close")],
+        Some(Modal::YouTube(_)) => vec![("p", "play"), ("enter", "download"), ("/", "new search"), ("esc", "close")],
         Some(Modal::Tags(_)) => vec![("↑↓", "field"), ("enter", "save"), ("esc", "cancel")],
         Some(Modal::ConfirmDeleteGroup(Group::Album, _)) => vec![("enter", "delete"), ("s", "delete its songs too"), ("esc", "cancel")],
         Some(Modal::Settings(s)) if s.cursor == 6 => vec![("↑↓", "setting"), ("enter", "bring them back"), ("esc", "close")],
@@ -361,6 +368,10 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
     if app.looking_up && matches!(app.items, Items::Groups(Group::Album | Group::Genre, _)) {
         title.push(Span::styled("· looking for more… ", Style::default().fg(p.dim)));
     }
+    let missing = app.current_playlist().map_or(0, |name| crate::persist::get(|db| db.wanted.get(&name).map_or(0, Vec::len)));
+    if missing > 0 {
+        title.push(Span::styled(format!("· {missing} not in your music yet: W "), Style::default().fg(p.dim)));
+    }
     let block = pane_block(Line::from(title), focused, p);
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -433,7 +444,11 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                     Style::default()
                 };
                 let fg = |c: Color| if selected && focused { base } else { base.fg(c) };
-                let title_style = if playing { fg(p.accent).add_modifier(Modifier::BOLD) } else { fg(p.text) };
+                let title_style = match () {
+                    _ if playing => fg(p.accent).add_modifier(Modifier::BOLD),
+                    _ if crate::queue::is_unwanted(t) => fg(p.dim),
+                    _ => fg(p.text),
+                };
                 let time = fmt_time(t.duration);
                 if wide {
                     lines.push(Line::from(vec![
@@ -658,7 +673,12 @@ fn draw_now_info(f: &mut Frame, app: &mut App, area: Rect, p: Pal, big: bool) {
 
     // Switches.
     let on = |b: bool| Style::default().fg(if b { p.accent } else { p.dim });
-    let mut flags = vec![Span::styled("shuffle", on(app.shuffle)), Span::raw("  "), Span::styled("repeat", on(app.repeat)), Span::raw("  ")];
+    let mut flags = vec![Span::styled("shuffle", on(app.queue.shuffle)), Span::raw("  ")];
+    let one = app.queue.repeat == Repeat::One;
+    flags.extend([Span::styled(if one { "repeat one" } else { "repeat" }, on(app.queue.repeat != Repeat::Off)), Span::raw("  ")]);
+    if app.sleep.is_some() {
+        flags.extend([Span::styled("sleep", on(true)), Span::raw("  ")]);
+    }
     match app.output {
         Output::Laptop => flags.push(Span::styled(format!("vol {}%", (app.volume * 100.0).round()), Style::default().fg(p.sub))),
         Output::Phone => flags.push(Span::styled("on phone", Style::default().fg(p.accent))),
@@ -805,6 +825,60 @@ fn dialog(f: &mut Frame, area: Rect, title: &str, p: Pal) -> Rect {
     Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), inner.height)
 }
 
+/// How much was listened to, when, and to what.
+fn listening(f: &mut Frame, area: Rect, period: crate::history::Period, figures: &crate::history::Figures, p: Pal) {
+    use crate::history::{Period, Top};
+    let r = centered(area, 92, 27);
+    let inner = dialog(f, r, "Your listening", p);
+    let (text, dim, accent) = (Style::default().fg(p.text), Style::default().fg(p.dim), Style::default().fg(p.accent));
+    let time = |secs: u64| match (secs / 3600, secs / 60 % 60) {
+        (0, 0) => format!("{secs} s"),
+        (0, m) => format!("{m} min"),
+        (h, m) => format!("{h} h {m} min"),
+    };
+    let mut lines = vec![Line::from(
+        Period::ALL.iter().flat_map(|(which, name)| [Span::styled(format!(" {name} "), if *which == period { Style::default().fg(Color::Black).bg(p.accent) } else { dim }), Span::raw(" ")]).collect::<Vec<_>>(),
+    )];
+    if figures.plays == 0 {
+        lines.extend([Line::raw(""), Line::styled("No music in this time. A song counts once you have heard half a minute of it.", dim)]);
+        return f.render_widget(Paragraph::new(lines), inner);
+    }
+    let (songs, artists) = figures.different;
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::styled(time(figures.secs), accent.add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" · {} plays · {songs} songs by {artists} artists · {} days in a row", figures.plays, figures.streak.0), text),
+    ]));
+    // One column for each day or month, as high as it was long.
+    let most = figures.over_time.iter().map(|(_, s)| *s).max().unwrap_or(0).max(1);
+    let step = |s: u64, row: u64| [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][((s * 24 / most).saturating_sub(row * 8)).min(8) as usize];
+    let wide = (inner.width as usize / figures.over_time.len().max(1)).clamp(1, 9);
+    lines.push(Line::raw(""));
+    for row in (0..3).rev() {
+        lines.push(Line::styled(figures.over_time.iter().map(|(_, s)| step(*s, row).repeat(wide.max(2) - 1) + " ").collect::<String>(), accent));
+    }
+    if wide > 6 {
+        lines.push(Line::styled(figures.over_time.iter().map(|(name, _)| pad(name, wide)).collect::<String>(), dim));
+    }
+    let half = inner.width as usize / 2 - 1;
+    let ranked = |tops: &[Top], i: usize, by: bool| {
+        let Some(t) = tops.get(i) else { return vec![Span::raw(" ".repeat(half))] };
+        let plays = format!("{:>5} ", t.plays);
+        let name = if by && !t.by.is_empty() { format!("{} · {}", t.name, t.by) } else { t.name.clone() };
+        let bar = (t.secs * 6 / tops[0].secs.max(1)).max(1) as usize;
+        vec![Span::styled(pad(&fit(&name, half - 14), half - 13), text), Span::styled(pad(&"▬".repeat(bar), 7), accent), Span::styled(plays, dim)]
+    };
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(format!("{}  {}", pad("Songs", half), "Artists"), dim));
+    for i in 0..10 {
+        let mut line = ranked(&figures.songs, i, true);
+        line.push(Span::raw("  "));
+        line.extend(ranked(&figures.artists, i, false));
+        lines.push(Line::from(line));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
 fn input_line(f: &mut Frame, area: Rect, input: &crate::app::Input, p: Pal, cursor: bool) {
     let w = area.width as usize;
     // Scroll long text so the cursor stays visible.
@@ -836,7 +910,14 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 ("n  p", "next / previous song"),
                 ("← →", "seek (shift: 30 s)"),
                 ("+ -", "volume"),
-                ("s  r", "shuffle / repeat this song"),
+                ("s  r", "shuffle / repeat all, repeat one"),
+                ("u  U", "add to the queue / play next"),
+                ("z", "sleep timer"),
+                ("M", "play songs like this one (from YouTube)"),
+                ("A", "all releases of this artist"),
+                ("W", "songs a playlist still waits for"),
+                ("H", "your listening"),
+                ("N", "don't play this song (or again)"),
                 ("enter", "play song / open artist, album…"),
                 ("esc ⌫", "back / clear search"),
                 ("/", "search"),
@@ -844,7 +925,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 ("t", "now playing view"),
                 ("l", "like / unlike"),
                 ("e", "edit tags"),
-                ("k", "lyrics panel"),
+                ("k  K", "lyrics panel / choose other lyrics"),
                 ("j", "pronunciation (romaji, pinyin, …)"),
                 ("g", "translation"),
                 ("G", "furigana, or pinyin over the characters"),
@@ -853,12 +934,13 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 ("S", "sync selected lyric line to now"),
                 ("c", "new playlist"),
                 ("a", "add song to playlist"),
-                ("d", "remove song from playlist"),
+                ("d", "remove song from playlist or queue"),
+                ("⇧↑ ⇧↓", "move a playlist, or a song of one or in Up Next"),
                 ("R  D", "rename / delete playlist"),
                 ("X", "delete song, album or genre"),
                 ("x  i", "export / import playlist (CSV)"),
                 ("b  I", "playlist to / queue from the Discord bot"),
-                ("y", "search & download from YouTube"),
+                ("y", "YouTube: play (p) or download songs"),
                 ("o  O", "play on phone ⇄ here / phone code"),
                 ("v", "music video"),
                 ("B", "visualiser"),
@@ -876,6 +958,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
             lines.push(Line::from(Span::styled("Mouse: click, double-click, scroll", Style::default().fg(p.dim))));
             f.render_widget(Paragraph::new(lines), inner);
         }
+        Modal::Listening(period, figures) => listening(f, area, *period, figures, p),
         Modal::Prompt(pr) => {
             let r = centered(area, 64, 6);
             let inner = dialog(f, r, &pr.title, p);
@@ -938,6 +1021,61 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 .collect();
             f.render_widget(Paragraph::new(lines), inner);
         }
+        Modal::Releases(l) => {
+            let r = centered(area, 96, (l.all.len() as u16 + 2).clamp(9, area.height.saturating_sub(2).max(9)));
+            let inner = dialog(f, r, &format!("{}: all releases", l.of), p);
+            if l.all.is_empty() {
+                return f.render_widget(Paragraph::new(l.message.as_str()).style(Style::default().fg(p.dim)).wrap(ratatui::widgets::Wrap { trim: true }), inner);
+            }
+            let h = inner.height as usize;
+            let offset = scroll(app.areas.modal_offset, l.cursor, h, l.all.len());
+            app.areas.modal_offset = offset;
+            app.areas.modal_rows = inner;
+            let room = (inner.width as usize).saturating_sub(30);
+            let lines: Vec<Line> = (offset..l.all.len().min(offset + h))
+                .map(|i| {
+                    let (r, own) = &l.all[i];
+                    let (name, dim, mark) = if i == l.cursor { (sel, sel, sel) } else { (Style::default().fg(p.text), Style::default().fg(p.dim), Style::default().fg(p.accent)) };
+                    Line::from(vec![Span::styled(if *own { "✓ " } else { "  " }, mark), Span::styled(pad(&fit(&r.name, room - 1), room), name), Span::styled(pad(&r.kind, 8), dim), Span::styled(pad(&r.when(), 20), dim)])
+                })
+                .collect();
+            f.render_widget(Paragraph::new(lines), inner);
+        }
+        Modal::Lyrics(d) => {
+            let r = centered(area, 120, (d.found.len() as u16 + 4).clamp(9, area.height.saturating_sub(2).max(9)));
+            let inner = dialog(f, r, &format!("Lyrics for “{}”", d.title), p);
+            input_line(f, Rect::new(inner.x, inner.y, inner.width, 1), &d.input, p, d.typing);
+            let rows = Rect::new(inner.x, inner.y + 2, inner.width, inner.height.saturating_sub(2));
+            if d.found.is_empty() {
+                return f.render_widget(Paragraph::new(d.message).style(Style::default().fg(p.sub)).wrap(ratatui::widgets::Wrap { trim: true }), rows);
+            }
+            let h = rows.height as usize;
+            let offset = scroll(app.areas.modal_offset, d.cursor, h, d.found.len());
+            app.areas.modal_offset = offset;
+            app.areas.modal_rows = rows;
+            let room = (rows.width as usize).saturating_sub(54);
+            let lines: Vec<Line> = (offset..d.found.len().min(offset + h))
+                .map(|i| {
+                    let o = &d.found[i];
+                    let (kind, color) = match () {
+                        _ if o.fits(d.secs()) => ("in time", p.green),
+                        _ if o.synced => ("other length", p.dim),
+                        _ => ("only the words", p.dim),
+                    };
+                    let on = i == d.cursor && !d.typing;
+                    let style = |c| if on { sel } else { Style::default().fg(c) };
+                    let length = format!("{}:{:02} ", o.secs as u32 / 60, o.secs as u32 % 60);
+                    Line::from(vec![
+                        Span::styled(pad(&fit(&o.start.join(" / "), room.saturating_sub(2)), room), style(p.text)),
+                        Span::styled(pad(&fit(&o.artist, 20), 22), style(p.dim)),
+                        Span::styled(pad(o.lang.map(crate::lang::name).unwrap_or_default(), 11), style(p.dim)),
+                        Span::styled(pad(&length, 6), style(p.dim)),
+                        Span::styled(pad(kind, 15), style(color)),
+                    ])
+                })
+                .collect();
+            f.render_widget(Paragraph::new(lines), rows);
+        }
         Modal::YouTube(d) => {
             // Bigger than the other dialogs, with room for a cover preview.
             let h = (d.results.len() as u16 + 6).clamp(16, area.height.saturating_sub(2).max(9));
@@ -953,7 +1091,10 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 d.message.clone()
             };
             if let Some(m) = msg {
-                f.render_widget(Paragraph::new(Span::styled(fit(&m, inner.width as usize), Style::default().fg(p.sub))), Rect::new(inner.x, y, inner.width, 1));
+                // Without results there is room for more than a line.
+                let (m, lines) = if d.results.is_empty() { (m, inner.bottom().saturating_sub(y)) } else { (fit(&m, inner.width as usize), 1) };
+                let text = Paragraph::new(m).style(Style::default().fg(p.sub)).wrap(ratatui::widgets::Wrap { trim: true });
+                f.render_widget(text, Rect::new(inner.x, y, inner.width, lines));
                 y += 1;
             }
             // Preview of the selected result on the right, when there's room.
@@ -1028,7 +1169,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 .enumerate()
                 .map(|(i, label)| {
                     let style = if i == st.cursor { sel } else { Style::default().fg(p.text) };
-                    let value = if i == 4 || i == 6 {
+                    let value = if matches!(i, 4 | 6 | 18 | 20) {
                         fit(&app.settings_value(i), w / 2)
                     } else {
                         format!("‹ {} ›", app.settings_value(i))
@@ -1038,14 +1179,26 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 })
                 .collect();
             lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled("Saved to ~/.config/lavanda/config.toml", Style::default().fg(p.dim))));
-            f.render_widget(Paragraph::new(lines), inner);
+            lines.push(Line::from(Span::styled(fit(&format!("Saved to {}", crate::config::config_path().display()), w), Style::default().fg(p.dim))));
+            // In a low terminal, the part around the chosen one.
+            let (all, room) = (lines.len() as u16, inner.height);
+            let top = (st.cursor as u16 + 3).saturating_sub(room);
+            f.render_widget(Paragraph::new(lines).scroll((top, 0)), inner);
+            if top + room < all {
+                let more = " ↓ more ";
+                f.render_widget(Span::styled(more, Style::default().fg(p.sub)), Rect { x: r.right() - width(more) as u16 - 2, y: r.bottom() - 1, width: width(more) as u16, height: 1 });
+            }
         }
         Modal::Phone => {
-            let w = (area.width.min(96) as usize).saturating_sub(4);
             let (tailnet, local): (Vec<&String>, Vec<&String>) = app.phone_addresses.iter().partition(|u| !u.starts_with("http://localhost"));
+            // For the phone's camera, where there is room beside the text.
+            let dots = app.phone.as_ref().zip(tailnet.first()).map(|(s, link)| crate::phone::qr(&format!("{link}{}", s.key()))).unwrap_or_default();
+            let side = dots.len() as u16 + 4;
+            let (qr_w, qr_h) = if dots.is_empty() || area.width < side + 50 || area.height < side / 2 + 4 { (0, 0) } else { (side + 2, side.div_ceil(2)) };
+            let w = (area.width.min(96) as usize).saturating_sub(4 + qr_w as usize);
             let code = app.phone_code.as_deref().map(|c| format!("{} {}", &c[..3], &c[3..])).unwrap_or_default();
-            let mut lines = vec![Line::from(Span::styled("On your phone, open in Safari (or any browser):", Style::default().fg(p.text)))];
+            let how = if qr_w > 0 { "Point the phone's camera at this, or open in its browser:" } else { "On your phone, open in Safari (or any browser):" };
+            let mut lines: Vec<Line> = wrap(how, w).into_iter().map(|part| Line::from(Span::styled(part, Style::default().fg(p.text)))).collect();
             let addr = |lines: &mut Vec<Line<'static>>, u: &str| {
                 for part in wrap(u, w) {
                     lines.push(Line::from(Span::styled(part, Style::default().fg(p.accent).add_modifier(Modifier::BOLD))));
@@ -1073,15 +1226,8 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 lines.push(Line::from(Span::styled(part, Style::default().fg(p.dim))));
             }
             lines.push(Line::from(""));
-            if !tailnet.is_empty() {
-                if let Some(u) = local.first() {
-                    let port = crate::config::get().phone_port;
-                    for part in wrap(&format!("Without Tailscale: SSH with -L {port}:127.0.0.1:{port}, then {u}"), w) {
-                        lines.push(Line::from(Span::styled(part, Style::default().fg(p.dim))));
-                    }
-                }
-            } else {
-                for part in wrap("That's through an SSH tunnel; with Tailscale it works without one.", w) {
+            if tailnet.is_empty() {
+                for part in wrap("Only this computer can open that. For a phone, get Tailscale (free) on both, or turn on “Phone in the home network too” in the settings (,).", w) {
                     lines.push(Line::from(Span::styled(part, Style::default().fg(p.dim))));
                 }
             }
@@ -1091,9 +1237,23 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect, p: Pal) {
                 None => Span::styled("Waiting for the phone…", Style::default().fg(p.sub)),
             };
             lines.push(Line::from(seen));
-            lines.push(Line::from(Span::styled(fit("o moves the music back to this computer.", w), Style::default().fg(p.dim))));
-            let r = centered(area, 96, lines.len() as u16 + 2);
-            let inner = dialog(f, r, "Play on your phone", p);
+            let what = match app.output {
+                Output::Phone => "This page plays what is played here. o moves the music back to this computer.",
+                Output::Laptop => "It opens your whole library as an app. o plays the music from here on the phone instead.",
+            };
+            for part in wrap(what, w) {
+                lines.push(Line::from(Span::styled(part, Style::default().fg(p.dim))));
+            }
+            let r = centered(area, 96, (lines.len() as u16).max(qr_h) + 2);
+            let mut inner = dialog(f, r, "On your phone", p);
+            if qr_w > 0 {
+                // Two rows of dots in each line, with some white around.
+                let dark = |x: i32, y: i32| usize::try_from(y - 2).ok().and_then(|y| dots.get(y)?.get(usize::try_from(x - 2).ok()?).copied()).unwrap_or(false);
+                let row = |y: i32| (0..side as i32).map(|x| match (dark(x, 2 * y), dark(x, 2 * y + 1)) { (true, true) => '█', (true, false) => '▀', (false, true) => '▄', _ => ' ' }).collect::<String>();
+                let picture: Vec<Line> = (0..qr_h as i32).map(|y| Line::from(row(y))).collect();
+                f.render_widget(Paragraph::new(picture).style(Style::default().fg(Color::Black).bg(Color::White)), Rect { width: side, height: qr_h.min(inner.height), ..inner });
+                inner = Rect { x: inner.x + qr_w, width: inner.width.saturating_sub(qr_w), ..inner };
+            }
             f.render_widget(Paragraph::new(lines), inner);
         }
     }
@@ -1129,7 +1289,7 @@ fn yt_preview(f: &mut Frame, d: &crate::app::YtDialog, area: Rect, p: Pal) {
     } else if d.downloading.contains(&r.url) {
         Span::styled("downloading…", Style::default().fg(p.sub))
     } else {
-        Span::styled("enter: download", Style::default().fg(p.accent))
+        Span::styled("enter: download   p: play only", Style::default().fg(p.accent))
     };
     lines.push(Line::from(state));
     if let Some(list) = &d.list_title {

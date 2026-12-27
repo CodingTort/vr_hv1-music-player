@@ -8,21 +8,33 @@ use crate::config::Config;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
     Theme,
+    OwnTheme,
     Background,
     Shape,
     /// And the widths of the panels (`state.rs`).
     Window,
+    /// What it does rather than how it looks.
+    Habits,
+    Sidebar,
+    Buttons,
     Player,
     /// And the lists' columns (`persist.rs`).
     Lists,
     Home,
     Lyrics,
+    LyricsLook,
     LyricsExtras,
+    Keys,
     Video,
     Library,
     Downloads,
     Playback,
+    Sound,
+    Equalizer,
+    Phone,
     Bot,
+    Discord,
+    About,
 }
 
 impl Part {
@@ -32,22 +44,36 @@ impl Part {
             ($($field:ident),*) => {{ $(to.$field.clone_from(&from.$field);)* }};
         }
         match self {
-            Part::Theme => copy!(theme_mode, theme_preset, accent),
+            Part::Theme => {
+                copy!(theme_mode, theme_preset, accent);
+                Part::OwnTheme.copy(from, to);
+            }
+            Part::OwnTheme => copy!(own_base, own_panels, own_text, own_accent),
             Part::Background => {
-                copy!(background_kind, background_color, background_gradient_from, background_gradient_to, background_gradient_angle, background_image, use_glassmorphism)
+                copy!(background_kind, background_color, background_gradient_from, background_gradient_to, background_gradient_angle, background_image, background_dim, background_moves, use_glassmorphism)
             }
             Part::Shape => copy!(ui_font, ui_scale, corner_radius, density),
-            Part::Window => copy!(sidebar, player_position, progress_style, panel_side),
-            Part::Player => copy!(show_visualizer, visualizer_in_bar, spectrum_style, cover_size),
-            Part::Lists => copy!(clean_titles),
-            Part::Home => copy!(home_sections),
-            Part::Lyrics => copy!(lyrics_online, lyrics_size, lyrics_align),
+            Part::Window => copy!(sidebar, player_position, progress_style, panel_side, animations),
+            Part::Habits => copy!(mini_on_top, close_hides, start_page),
+            Part::Sidebar => copy!(sidebar_items),
+            Part::Buttons => copy!(bar_buttons),
+            Part::Player => copy!(show_visualizer, visualizer_in_bar, spectrum_style, spectrum_colors, cover_shape, cover_size),
+            Part::Lists => copy!(clean_titles, click_plays),
+            Part::Home => copy!(home_sections, card_size, greeting, discover, mixes),
+            Part::Lyrics => copy!(lyrics_online),
+            Part::LyricsLook => copy!(lyrics_size, lyrics_align, lyrics_font, lyrics_weight, lyrics_color),
+            Part::Keys => copy!(shortcuts),
             Part::LyricsExtras => copy!(lyrics_translation, translate_to, lyrics_pronunciation, lyrics_furigana, lyrics_pinyin_above),
             Part::Video => copy!(video_quality, video_hardware, video_delay_ms),
             Part::Library => copy!(look_up),
             Part::Downloads => copy!(yt_dlp_format, yt_dlp_quality),
-            Part::Playback => copy!(seek_step, notifications),
+            Part::Playback => copy!(seek_step, notifications, shuffle_style, carry_on, keep_history, when_over),
+            Part::Sound => copy!(crossfade, loudness, speed, output),
+            Part::Equalizer => copy!(equalizer, equalizer_bands),
+            Part::Phone => copy!(phone, phone_wifi),
             Part::Bot => copy!(bot_data_dir),
+            Part::Discord => copy!(discord, discord_app),
+            Part::About => copy!(updates),
         }
     }
 }
@@ -63,7 +89,11 @@ mod tests {
             music_dir: "/songs".into(),
             volume: 0.3,
             shuffle: true,
+            shuffle_style: "random".into(),
             repeat: true,
+            carry_on: false,
+            keep_history: false,
+            when_over: "more".into(),
             language: "de".into(),
             seek_step: 30,
             volume_step: 0.1,
@@ -87,6 +117,8 @@ mod tests {
             spectrum_style: "bottom".into(),
             cover_size: 460.0,
             phone_port: 1,
+            phone: true,
+            phone_wifi: true,
             bot_data_dir: "/bot".into(),
             accent: "cover".into(),
             ui_font: "Serif".into(),
@@ -96,11 +128,18 @@ mod tests {
             player_position: "top".into(),
             panel_side: "left".into(),
             progress_style: "edge".into(),
+            mini_on_top: false,
+            close_hides: true,
             show_visualizer: false,
             visualizer_in_bar: true,
             clean_titles: false,
             home_sections: Vec::new(),
+            discover: false,
+            mixes: false,
             notifications: false,
+            updates: false,
+            discord: true,
+            discord_app: "1".into(),
             lyrics_size: 40.0,
             lyrics_align: "center".into(),
             lyrics_furigana: false,
@@ -111,12 +150,37 @@ mod tests {
             video_quality: 1080,
             video_hardware: true,
             video_delay_ms: 100,
+            crossfade: 6.0,
+            loudness: "loud".into(),
+            equalizer: true,
+            equalizer_bands: vec![1.0; 10],
+            speed: 1.25,
+            output: "speakers".into(),
+            own_base: "#111111".into(),
+            own_panels: "#222222".into(),
+            own_text: "#eeeeee".into(),
+            own_accent: "#00ff00".into(),
+            background_dim: 0.5,
+            background_moves: true,
+            animations: false,
+            cover_shape: "record".into(),
+            spectrum_colors: "rainbow".into(),
+            bar_buttons: Vec::new(),
+            sidebar_items: Vec::new(),
+            card_size: 200.0,
+            greeting: "Hi".into(),
+            start_page: "last".into(),
+            click_plays: true,
+            lyrics_font: "Serif".into(),
+            lyrics_weight: "normal".into(),
+            lyrics_color: "#ffffff".into(),
+            shortcuts: [("next".to_string(), "x".to_string())].into(),
         };
         let table = |c: &Config| toml::Table::try_from(c).unwrap();
         let (before, defaults) = (table(&changed), table(&Config::default()));
         assert!(before.iter().all(|(k, v)| defaults[k] != *v));
         let mut reverted = Vec::new();
-        for part in [Theme, Background, Shape, Window, Player, Lists, Home, Lyrics, LyricsExtras, Video, Library, Downloads, Playback, Bot] {
+        for part in [Theme, Background, Shape, Window, Habits, Sidebar, Buttons, Player, Lists, Home, Lyrics, LyricsLook, LyricsExtras, Keys, Video, Library, Downloads, Playback, Sound, Equalizer, Phone, Bot, Discord, About] {
             let mut cfg = changed.clone();
             part.copy(&Config::default(), &mut cfg);
             for (key, value) in table(&cfg) {

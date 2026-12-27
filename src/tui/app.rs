@@ -1,20 +1,28 @@
 //! State and behaviour of the terminal client. Drawing lives in `view.rs`,
-//! key and mouse handling in `input.rs`, the phone player in `phone.rs`.
+//! key and mouse handling in `input.rs`, the phone player in `phone/mod.rs`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mpris_server::{LoopStatus, PlaybackStatus};
 use ratatui::layout::Rect;
 use tokio::runtime::Handle;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use crate::audio::{AudioCommand, AudioEvent, AudioPlayer, MprisCommand, MprisUpdate, PlaybackState};
+use crate::audio::mpris::{LoopStatus, PlaybackStatus};
+use crate::audio::{AudioCommand, AudioEvent, AudioPlayer, MprisCommand, MprisUpdate, PlaybackState, Tuning};
 use crate::catalog::{self, Kind};
+use crate::config::Config;
+use crate::history::Listening;
 use crate::library::models::{same_name, Song, Track};
-use crate::lyrics::{Book, LyricLine, Query, Want};
+use crate::lyrics::{Book, LyricLine, Offer, Query, Want};
+use crate::phone;
+use crate::playlist_io::{self, Row};
+use crate::queue::{is_unwanted, Queue, Repeat, Sleep, SongRef, SLEEPY};
+use crate::releases::Release;
+use crate::search::{Field, Index};
+use crate::stream;
 use crate::youtube::YtResult;
 
 // ── Background work ──────────────────────────────────────────────────────────
@@ -22,19 +30,33 @@ use crate::youtube::YtResult;
 /// Results of work done off the UI thread.
 pub enum Job {
     Lyrics(crate::lyrics::Done),
+    LyricsFound(String, Result<Vec<Offer>, String>),
     YtResults(u64, Result<Vec<YtResult>, String>),
     YtResolved(u64, Result<crate::youtube::Resolved, String>),
-    YtChecked(Option<String>),
+    Releases(String, Result<Vec<Release>, String>),
+    Newer(crate::update::Newer),
+    ToolsHere(Result<(), String>),
     YtPreview(String, Option<image::RgbaImage>),
     YtDownloaded(String, Result<Option<PathBuf>, String>),
     ImportDownloaded(Result<Option<PathBuf>, String>),
-    Scanned(Vec<Song>, Rescan),
+    Scanned(Vec<SongRef>, Rescan),
+    FolderLooked(bool),
+    /// The sound outputs there are.
+    Outputs(Vec<(String, String)>),
     /// The music catalogue was asked about some songs.
     LookedUp(Result<(), String>),
     Cover(PathBuf, Option<image::RgbaImage>),
     /// Where a video (by its id) can be streamed from.
     Video(String, Result<Arc<crate::video::Info>, String>),
     PhoneAddresses(Vec<String>),
+    /// Names and lyrics, ready to be searched.
+    Indexed(Index),
+    /// A song has arrived from YouTube to be played, or not.
+    Fetched(PathBuf, Result<(), String>),
+    /// Which video a song is that a playlist waits for: to keep it, or to play.
+    WantedFound(String, Row, bool, Result<Row, String>),
+    /// Songs that go with one, to start now or to follow the queue.
+    Radio(Result<Vec<SongRef>, String>, bool),
 }
 
 /// Why the library was scanned again.
@@ -44,6 +66,8 @@ pub enum Rescan {
     AfterDownload,
     AfterImport,
     AfterDelete,
+    /// Files came into the music folder, or went.
+    Noticed,
 }
 
 // ── Navigation ───────────────────────────────────────────────────────────────
@@ -60,6 +84,8 @@ pub enum Group {
     Artist,
     Album,
     Genre,
+    /// One that makes itself.
+    Mix,
 }
 
 impl Group {
@@ -68,6 +94,7 @@ impl Group {
             Group::Artist => "Artists",
             Group::Album => "Albums",
             Group::Genre => "Genres",
+            Group::Mix => "Mixes",
         }
     }
 }
@@ -80,6 +107,8 @@ pub enum Nav {
     Liked,
     Recent,
     MostPlayed,
+    /// What plays next.
+    Queue,
     Playlist(String),
 }
 
@@ -91,6 +120,7 @@ impl Nav {
             Nav::Liked => "Liked Songs".into(),
             Nav::Recent => "Recently Played".into(),
             Nav::MostPlayed => "Most Played".into(),
+            Nav::Queue => "Up Next".into(),
             Nav::Playlist(name) => name.clone(),
         }
     }
@@ -102,6 +132,8 @@ pub enum Source {
     Nav(Nav),
     /// The songs of one artist, album or genre.
     Group(Group, String),
+    /// Songs that are there more than once.
+    Twice,
 }
 
 pub enum Items {
@@ -199,6 +231,8 @@ pub enum PlaylistPrompt {
     Import,
     /// Set the YoutubeMusicDiscordBot data folder.
     BotDir,
+    /// Set the ID of the listener's application at Discord.
+    DiscordApp,
 }
 
 pub struct Prompt {
@@ -206,6 +240,16 @@ pub struct Prompt {
     pub hint: String,
     pub input: Input,
     pub purpose: PlaylistPrompt,
+}
+
+/// What an artist brought out.
+pub struct ReleaseList {
+    pub of: String,
+    /// With whether the library has it.
+    pub all: Vec<(Release, bool)>,
+    pub cursor: usize,
+    /// What there is to say instead of a list.
+    pub message: String,
 }
 
 pub struct YtDialog {
@@ -221,8 +265,32 @@ pub struct YtDialog {
     pub saved: HashSet<String>,
     /// Set when the results are a pasted playlist or album: its name.
     pub list_title: Option<String>,
+    /// The results are the songs of a release: they follow one another.
+    pub release: bool,
+    /// They are the songs that this playlist waits for.
+    pub wanted: Option<(String, Vec<Row>)>,
     /// Large cover of the selected result (16:9).
     pub preview: Option<(String, image::RgbaImage)>,
+}
+
+/// Lyrics to choose from, for one song.
+pub struct LyricsDialog {
+    song: Query,
+    pub title: String,
+    pub input: Input,
+    pub found: Vec<Offer>,
+    pub cursor: usize,
+    /// The search box has the keyboard (else the list).
+    pub typing: bool,
+    pub message: &'static str,
+    /// What was searched for last.
+    asked: String,
+}
+
+impl LyricsDialog {
+    pub fn secs(&self) -> f64 {
+        self.song.duration.as_secs_f64()
+    }
 }
 
 pub const TAG_FIELDS: [&str; 7] = ["Title", "Artist", "Album", "Genre", "Year", "Track", "Disc"];
@@ -244,12 +312,16 @@ pub enum Modal {
     Help,
     Prompt(Prompt),
     AddToPlaylist { path: PathBuf, cursor: usize },
+    /// What was listened to.
+    Listening(crate::history::Period, crate::history::Figures),
     ConfirmDelete(String),
     /// Songs (path, title) waiting for the delete confirmation.
     ConfirmDeleteSongs(Vec<(PathBuf, String)>),
     /// An album or genre waiting for it.
     ConfirmDeleteGroup(Group, String),
     YouTube(YtDialog),
+    Releases(ReleaseList),
+    Lyrics(LyricsDialog),
     Tags(TagEditor),
     Settings(Settings),
     Phone,
@@ -295,13 +367,21 @@ pub struct Areas {
     pub modal_offset: usize,
 }
 
+/// A song of a list, as the YouTube dialog shows it.
+fn as_result(row: &Row) -> YtResult {
+    let duration = if row.secs > 0 { format!("{}:{:02}", row.secs / 60, row.secs % 60) } else { String::new() };
+    let title = if row.title.is_empty() { row.id.clone() } else { row.title.clone() };
+    YtResult { id: row.id.clone(), title, uploader: row.artist.clone(), duration, url: if row.id.is_empty() { String::new() } else { crate::youtube::link(&row.id) } }
+}
+
 struct ImportJob {
     name: String,
-    rows: Vec<crate::playlist_io::Row>,
     pending: VecDeque<String>,
     total: usize,
     done: usize,
     failed: usize,
+    /// Why none of them can be had.
+    why: String,
 }
 
 // ── App ──────────────────────────────────────────────────────────────────────
@@ -314,7 +394,12 @@ pub struct App {
     jobs: UnboundedSender<Job>,
 
     // Library
-    pub tracks: Vec<Song>,
+    pub tracks: Vec<SongRef>,
+    /// The last so many of them aren't in it: they are played from YouTube.
+    guests: usize,
+    mixes: Vec<crate::mixes::Mix>,
+    index: Arc<Index>,
+    indexed: bool,
     /// The music catalogue is being asked for albums and genres.
     pub looking_up: bool,
     pub nav: Vec<Nav>,
@@ -334,12 +419,24 @@ pub struct App {
     pub player: AudioPlayer,
     pub state: PlaybackState,
     pub current: Option<usize>,
-    queue: Vec<usize>,
-    queue_pos: usize,
-    /// Chosen when a song starts, so the phone can load it in advance.
-    shuffle_next: Option<usize>,
-    pub shuffle: bool,
-    pub repeat: bool,
+    pub queue: Queue,
+    tuning: Tuning,
+    listening: Listening,
+    pub sleep: Option<Sleep>,
+    /// The music is fading out already.
+    fading: bool,
+    /// Songs in a row that couldn't be played.
+    failed: usize,
+    /// The queue's song is still on its way from YouTube.
+    pub waiting: bool,
+    /// This one takes over as soon as it is here; the music goes on meanwhile.
+    coming: Option<SongRef>,
+    /// Songs on their way; `None` when one couldn't be fetched.
+    fetching: HashMap<PathBuf, Option<tokio::task::AbortHandle>>,
+    /// When the place in the queue was last written down.
+    kept: Instant,
+    /// The sound outputs there are: the system's name for each, and one to show.
+    outputs: Vec<(String, String)>,
     pub position: Duration,
     pub duration: Duration,
     pub volume: f32,
@@ -369,16 +466,19 @@ pub struct App {
     /// The colours on screen, so that only real changes are sent out.
     pub video_drawn: Vec<[u8; 3]>,
     /// Links can expire: a failed video is looked up again once.
-    video_retried: bool,
+    video_retries: u8,
 
     // Dialogs
     pub modal: Option<Modal>,
     import_job: Option<ImportJob>,
+    /// The programs that YouTube needs are on their way.
+    getting_tools: bool,
     yt_search_seq: u64,
 
     // Phone
     pub output: Output,
     pub phone: Option<crate::phone::Server>,
+    phone_events: (UnboundedSender<phone::Event>, UnboundedReceiver<phone::Event>),
     /// Where the phone can reach the player (no key in them).
     pub phone_addresses: Vec<String>,
     /// The pairing code shown in the phone dialog.
@@ -397,6 +497,8 @@ pub struct App {
     pub bot_data_dir: String,
     theme_name: String,
     theme_checked: Instant,
+    /// The music folder, too. `None` while it is being looked at.
+    folder_checked: Option<Instant>,
 
     // MPRIS
     mpris_tx: UnboundedSender<MprisUpdate>,
@@ -417,6 +519,10 @@ impl App {
             rt,
             jobs,
             tracks,
+            guests: 0,
+            mixes: Vec::new(),
+            index: Arc::default(),
+            indexed: false,
             looking_up: false,
             nav: Vec::new(),
             nav_cursor: 0,
@@ -431,11 +537,17 @@ impl App {
             player,
             state: PlaybackState::Stopped,
             current: None,
-            queue: Vec::new(),
-            queue_pos: 0,
-            shuffle_next: None,
-            shuffle: cfg.shuffle,
-            repeat: cfg.repeat,
+            queue: Queue::new(cfg.shuffle, if cfg.repeat { Repeat::One } else { Repeat::Off }),
+            tuning: Tuning::from(&*cfg),
+            listening: Listening::default(),
+            sleep: None,
+            fading: false,
+            failed: 0,
+            waiting: false,
+            coming: None,
+            fetching: HashMap::new(),
+            kept: Instant::now(),
+            outputs: Vec::new(),
             position: Duration::ZERO,
             duration: Duration::ZERO,
             volume: saved.volume.unwrap_or(cfg.volume).clamp(0.0, 1.0),
@@ -453,12 +565,14 @@ impl App {
             video: Video::Loading,
             screen,
             video_drawn: Vec::new(),
-            video_retried: false,
+            video_retries: 0,
             modal: None,
             import_job: None,
+            getting_tools: false,
             yt_search_seq: 0,
             output: Output::Laptop,
             phone: None,
+            phone_events: tokio::sync::mpsc::unbounded_channel(),
             phone_addresses: Vec::new(),
             phone_code: None,
             phone_published: None,
@@ -471,6 +585,7 @@ impl App {
             bot_data_dir: cfg.bot_data_dir.clone(),
             theme_name: crate::theme::read_current_theme_name(),
             theme_checked: Instant::now(),
+            folder_checked: Some(Instant::now()),
             mpris_tx,
             status: Status::default(),
             areas: Areas::default(),
@@ -482,6 +597,21 @@ impl App {
         app.refresh_items();
         app.publish_initial_mpris();
         app.look_up_albums();
+        if cfg.phone {
+            // (The desktop player may have it already.)
+            let _ = app.start_phone_server();
+        }
+        if cfg.carry_on {
+            app.carry_on();
+        }
+        if cfg.updates {
+            let jobs = app.jobs.clone();
+            app.rt.spawn(async move {
+                if let Some(newer) = crate::update::look("CodingTort/vr_hv1-music-player").await {
+                    let _ = jobs.send(Job::Newer(newer));
+                }
+            });
+        }
         app
     }
 
@@ -498,14 +628,30 @@ impl App {
     /// Once per frame: expire the status line, let the lyrics follow the
     /// song again after a pause in browsing them, follow the Omarchy theme.
     pub fn tick(&mut self) {
+        self.keep_time();
+        if let (true, Some(Modal::YouTube(d))) = (self.getting_tools, &mut self.modal) {
+            d.message = Some(format!("Fetching: {} MB so far", crate::tools::arrived()));
+        }
         if self.status.until.is_some_and(|t| Instant::now() >= t) {
             self.status = Status::default();
         }
         if self.lyric_cursor.is_some() && self.lyric_touched.is_none_or(|t| t.elapsed() >= LYRIC_PAUSE) {
             self.lyric_cursor = None;
         }
+        if self.import_job.is_none() && self.folder_checked.is_some_and(|t| t.elapsed() >= Duration::from_secs(60)) {
+            self.folder_checked = None;
+            let (dir, jobs) = (crate::config::get().music_path(), self.jobs.clone());
+            self.rt.spawn_blocking(move || {
+                let _ = jobs.send(Job::FolderLooked(crate::library::has_changed(&dir)));
+            });
+        }
         if self.theme_checked.elapsed() >= Duration::from_secs(3) {
             self.theme_checked = Instant::now();
+            // (The window may be open too.)
+            if crate::persist::look_again() {
+                self.rebuild_nav();
+                self.refresh_items();
+            }
             if self.theme_mode != "manual" {
                 let name = crate::theme::read_current_theme_name();
                 if name != self.theme_name {
@@ -526,10 +672,15 @@ impl App {
             Nav::Groups(Group::Artist),
             Nav::Groups(Group::Album),
             Nav::Groups(Group::Genre),
+            Nav::Groups(Group::Mix),
             Nav::Liked,
             Nav::Recent,
             Nav::MostPlayed,
+            Nav::Queue,
         ];
+        if !crate::config::get().mixes {
+            self.nav.retain(|n| *n != Nav::Groups(Group::Mix));
+        }
         self.nav.extend(playlists.into_iter().map(Nav::Playlist));
         self.nav_cursor = selected.and_then(|s| self.nav.iter().position(|n| *n == s)).unwrap_or(0);
     }
@@ -546,6 +697,9 @@ impl App {
     /// Shows what the library list's selection points at.
     pub fn select_nav(&mut self, idx: usize) {
         if let Some(nav) = self.nav.get(idx).cloned() {
+            if nav == Nav::Groups(Group::Mix) {
+                self.mixes = crate::mixes::of(self.library());
+            }
             self.nav_cursor = idx;
             self.source = Source::Nav(nav);
             self.query.clear();
@@ -555,17 +709,35 @@ impl App {
         }
     }
 
+    pub fn show_twice(&mut self) {
+        self.modal = None;
+        self.source = Source::Twice;
+        self.query.clear();
+        self.searching = false;
+        self.cursor = 0;
+        self.pane = Pane::List;
+        self.refresh_items();
+        if self.items.len() == 0 {
+            self.select_nav(self.nav_cursor);
+            self.info("Every song is there only once");
+        }
+    }
+
     fn group_key(t: &Song, g: Group) -> &str {
         match g {
             Group::Artist => &t.artist,
             Group::Album => &t.album,
             Group::Genre => &t.genre,
+            Group::Mix => "",
         }
     }
 
     /// The songs of an artist, album or genre.
     pub fn songs_of(&self, g: Group, name: &str) -> Vec<&Song> {
-        self.tracks.iter().filter(|t| same_name(Self::group_key(t, g), name)).collect()
+        if g == Group::Mix {
+            return self.mixes.iter().filter(|m| m.name == name).flat_map(|m| &m.songs).map(|s| &**s).collect();
+        }
+        self.library().iter().map(|t| &**t).filter(|t| same_name(Self::group_key(t, g), name)).collect()
     }
 
     fn library_order(&self, mut idx: Vec<usize>) -> Vec<usize> {
@@ -587,59 +759,102 @@ impl App {
         paths.iter().filter_map(|p| index.get(p.as_path()).copied()).collect()
     }
 
+    /// The songs without those that are only played from YouTube.
+    pub fn library(&self) -> &[SongRef] {
+        &self.tracks[..self.tracks.len() - self.guests]
+    }
+
+    pub fn begin_search(&mut self) {
+        self.searching = true;
+        self.make_index();
+    }
+
+    /// Gets names and lyrics ready to be searched.
+    fn make_index(&mut self) {
+        if !std::mem::replace(&mut self.indexed, true) {
+            let (songs, jobs) = (self.library().to_vec(), self.jobs.clone());
+            self.rt.spawn(async move {
+                let _ = jobs.send(Job::Indexed(Index::build(songs).await));
+            });
+        }
+    }
+
     /// Recomputes the middle list from `source` and the search text.
     pub fn refresh_items(&mut self) {
-        let q = self.query.text.to_lowercase();
-        let matches = |t: &Song| {
-            q.is_empty()
-                || t.title.to_lowercase().contains(&q)
-                || t.artist.to_lowercase().contains(&q)
-                || t.album.to_lowercase().contains(&q)
-                || t.genre.to_lowercase().contains(&q)
+        let q = self.query.text.trim().to_string();
+        let all: Vec<usize> = (0..self.library().len()).collect();
+        // Best first; songs with the words only in their lyrics come last.
+        let found: Vec<usize> = if q.is_empty() {
+            all.clone()
+        } else {
+            let counts = crate::persist::get(|db| db.play_counts.clone());
+            let found = self.index.find(self.library(), &q, Field::All, |p| counts.get(p).copied().unwrap_or(0));
+            let place: HashMap<&Path, usize> = self.library().iter().enumerate().map(|(i, s)| (s.path(), i)).collect();
+            let mut seen = HashSet::new();
+            found.songs.iter().chain(found.lines.iter().map(|(s, _)| s)).filter_map(|s| place.get(s.path()).copied()).filter(|i| seen.insert(*i)).collect()
         };
-        let all: Vec<usize> = (0..self.tracks.len()).collect();
+        let is_found: HashSet<usize> = found.iter().copied().collect();
+        let matches = |i: &usize| is_found.contains(i);
         self.items = match &self.source {
-            Source::Nav(Nav::Songs) => Items::Tracks(self.library_order(all.into_iter().filter(|&i| matches(&self.tracks[i])).collect())),
+            Source::Nav(Nav::Songs) if !q.is_empty() => Items::Tracks(found),
+            Source::Nav(Nav::Songs) => Items::Tracks(self.library_order(all)),
+            Source::Nav(Nav::Groups(Group::Mix)) => {
+                let words = q.to_lowercase();
+                Items::Groups(Group::Mix, self.mixes.iter().filter(|m| m.name.to_lowercase().contains(&words)).map(|m| (m.name.clone(), m.songs.len())).collect())
+            }
+            Source::Group(Group::Mix, name) => {
+                let paths: Vec<PathBuf> = self.songs_of(Group::Mix, name).iter().map(|s| s.path.clone()).collect();
+                Items::Tracks(self.by_paths(&paths).into_iter().filter(matches).collect())
+            }
             Source::Nav(Nav::Groups(g)) => {
                 let g = *g;
                 // "MYTH & ROID" and "Myth & Roid" are one artist.
                 let mut found: HashMap<String, (String, usize)> = HashMap::new();
-                for name in self.tracks.iter().map(|t| Self::group_key(t, g)) {
+                for name in self.library().iter().map(|t| Self::group_key(t, g)) {
                     found.entry(name.to_lowercase()).or_insert_with(|| (name.to_string(), 0)).1 += 1;
                 }
-                let mut groups: Vec<(String, usize)> = found.into_iter().filter(|(key, _)| q.is_empty() || key.contains(&q)).map(|(_, group)| group).collect();
+                let meant = self.index.meant(&q);
+                let mut groups: Vec<(String, usize)> = found.into_iter().filter(|(key, _)| q.is_empty() || key.contains(&q.to_lowercase()) || meant(key)).map(|(_, group)| group).collect();
                 groups.sort_by_key(|(name, _)| name.to_lowercase());
                 Items::Groups(g, groups)
             }
             Source::Group(g, name) => {
                 let (g, name) = (*g, name.to_lowercase());
                 Items::Tracks(self.library_order(
-                    all.into_iter().filter(|&i| Self::group_key(&self.tracks[i], g).to_lowercase() == name && matches(&self.tracks[i])).collect(),
+                    all.into_iter().filter(|&i| Self::group_key(&self.tracks[i], g).to_lowercase() == name && matches(&i)).collect(),
                 ))
+            }
+            Source::Twice => {
+                let paths: Vec<PathBuf> = playlist_io::twice(self.library()).iter().map(|s| s.path.clone()).collect();
+                Items::Tracks(self.by_paths(&paths).into_iter().filter(matches).collect())
             }
             Source::Nav(Nav::Liked) => {
                 let liked = crate::persist::get(|db| db.favorites.clone());
                 Items::Tracks(self.library_order(
-                    all.into_iter().filter(|&i| liked.contains(&self.tracks[i].path) && matches(&self.tracks[i])).collect(),
+                    all.into_iter().filter(|&i| liked.contains(&self.tracks[i].path) && matches(&i)).collect(),
                 ))
             }
             Source::Nav(Nav::Recent) => {
                 let paths: Vec<PathBuf> = crate::persist::get(|db| db.recently_played.iter().map(|(p, _)| p.clone()).collect());
-                Items::Tracks(self.by_paths(&paths).into_iter().filter(|&i| matches(&self.tracks[i])).collect())
+                Items::Tracks(self.by_paths(&paths).into_iter().filter(matches).collect())
             }
             Source::Nav(Nav::MostPlayed) => {
                 let counts = crate::persist::get(|db| db.play_counts.clone());
                 let mut idx: Vec<usize> = all
                     .into_iter()
-                    .filter(|&i| counts.get(&self.tracks[i].path).copied().unwrap_or(0) > 0 && matches(&self.tracks[i]))
+                    .filter(|&i| counts.get(&self.tracks[i].path).copied().unwrap_or(0) > 0 && matches(&i))
                     .collect();
                 idx.sort_by_key(|&i| std::cmp::Reverse(counts.get(&self.tracks[i].path).copied().unwrap_or(0)));
                 idx.truncate(100);
                 Items::Tracks(idx)
             }
+            Source::Nav(Nav::Queue) => {
+                let paths: Vec<PathBuf> = self.queue.songs.iter().skip(self.queue.pos).map(|s| s.path.clone()).collect();
+                Items::Tracks(self.by_paths(&paths))
+            }
             Source::Nav(Nav::Playlist(name)) => {
                 let paths = crate::persist::get(|db| db.playlists.get(name).cloned().unwrap_or_default());
-                Items::Tracks(self.by_paths(&paths).into_iter().filter(|&i| matches(&self.tracks[i])).collect())
+                Items::Tracks(self.by_paths(&paths).into_iter().filter(matches).collect())
             }
         };
         self.cursor = self.cursor.min(self.items.len().saturating_sub(1));
@@ -649,6 +864,7 @@ impl App {
         match &self.source {
             Source::Nav(n) => n.label(),
             Source::Group(g, name) => format!("{} › {}", g.plural(), if name.is_empty() { "(none)" } else { name }),
+            Source::Twice => "Songs you have twice".into(),
         }
     }
 
@@ -676,6 +892,12 @@ impl App {
     /// Enter on the list: play a song, or open a group.
     pub fn activate(&mut self) {
         match &self.items {
+            Items::Tracks(_) if self.source == Source::Nav(Nav::Queue) => {
+                if self.cursor > 0 && self.queue.pos + self.cursor < self.queue.songs.len() {
+                    self.start(self.queue.pos + self.cursor);
+                    self.cursor = 0;
+                }
+            }
             Items::Tracks(list) => {
                 if !list.is_empty() {
                     let (queue, pos) = (list.clone(), self.cursor);
@@ -724,30 +946,32 @@ impl App {
         });
     }
 
-    fn on_scanned(&mut self, tracks: Vec<Song>, why: Rescan) {
+    fn on_scanned(&mut self, tracks: Vec<SongRef>, why: Rescan) {
+        let new = tracks.len().saturating_sub(self.library().len());
         // Keep the playing song, the queue and the selection by path.
-        let path_of = |i: usize, t: &[Song]| t.get(i).map(|t| t.path.clone());
-        let current = self.current.and_then(|i| path_of(i, &self.tracks));
-        let queue: Vec<PathBuf> = self.queue.iter().filter_map(|&i| path_of(i, &self.tracks)).collect();
-        let next = self.shuffle_next.and_then(|i| path_of(i, &self.tracks));
+        let current = self.current.and_then(|i| self.tracks.get(i)).map(|t| t.path.clone());
+        let guests = self.tracks.split_off(self.tracks.len() - self.guests);
         self.tracks = tracks;
-        let find = |p: &PathBuf, t: &[Song]| t.iter().position(|x| &x.path == p);
-        self.current = current.and_then(|p| find(&p, &self.tracks));
-        self.queue = queue.iter().filter_map(|p| find(p, &self.tracks)).collect();
-        if let Some(c) = self.current {
-            self.queue_pos = self.queue.iter().position(|&i| i == c).unwrap_or(0);
-        }
-        self.shuffle_next = next.and_then(|p| find(&p, &self.tracks));
+        self.tracks.retain(|s| !stream::is_guest(&s.path));
+        self.indexed = false;
+        // Songs from YouTube stay as long as they are in the queue, or
+        // become the library's own if they are in it now.
+        let ids: HashSet<&str> = self.tracks.iter().filter_map(|t| t.yt_id.as_deref()).collect();
+        let guests: Vec<SongRef> = guests.into_iter().filter(|g| self.queue.songs.iter().any(|s| s.path == g.path) && !g.yt_id.as_deref().is_some_and(|id| ids.contains(id))).collect();
+        self.guests = guests.len();
+        self.tracks.extend(guests);
+        self.renew_queue();
+        self.current = current.and_then(|p| self.place_of(&p));
+        playlist_io::fill(self.library());
         self.refresh_items();
-        if let Some(phone) = &self.phone {
-            phone.set_library(&self.tracks);
-        }
+        self.tell_library();
         match why {
             Rescan::Manual => {
                 let n = self.tracks.len();
                 self.info(format!("Library rescanned: {n} songs"));
             }
-            Rescan::AfterDownload | Rescan::AfterDelete => {}
+            Rescan::Noticed if new > 0 => self.info(format!("{new} new {} in your music folder", if new == 1 { "song" } else { "songs" })),
+            Rescan::AfterDownload | Rescan::AfterDelete | Rescan::Noticed => {}
             Rescan::AfterImport => self.finish_import(),
         }
         self.look_up_albums();
@@ -756,7 +980,7 @@ impl App {
     /// Has the music catalogue asked about songs with no known album or
     /// genre, a few at a time so that they show up soon.
     fn look_up_albums(&mut self) {
-        let some: Vec<_> = self.tracks.iter().filter_map(|t| t.ask.clone()).take(8).collect();
+        let some: Vec<_> = self.library().iter().filter_map(|t| t.ask.clone()).take(8).collect();
         if self.looking_up || some.is_empty() {
             return;
         }
@@ -777,8 +1001,9 @@ impl App {
             Items::Tracks(_) => None,
         };
         for t in &mut self.tracks {
-            *t = Song::new(t.track.clone(), clean);
+            *t = Arc::new(Song::new(t.track.clone(), clean));
         }
+        self.renew_queue();
         if let Source::Group(g, name) = &self.source {
             if self.songs_of(*g, name).is_empty() {
                 let now = song.map(|i| Self::group_key(&self.tracks[i], *g)).filter(|now| !now.is_empty() && !name.is_empty());
@@ -794,25 +1019,49 @@ impl App {
             Items::Groups(_, all) => all.iter().position(|(name, _)| Some(name) == group.as_ref()),
         };
         self.cursor = at.unwrap_or(self.cursor);
-        if let Some(phone) = &self.phone {
-            phone.set_library(&self.tracks);
-        }
+        self.tell_library();
     }
 
     // ── Playback ─────────────────────────────────────────────────────────────
 
-    fn play_from(&mut self, queue: Vec<usize>, pos: usize) {
-        self.queue = queue;
-        self.queue_pos = pos.min(self.queue.len().saturating_sub(1));
-        if let Some(&idx) = self.queue.get(self.queue_pos) {
-            self.start(idx);
-        }
+    fn play_from(&mut self, songs: Vec<usize>, pos: usize) {
+        let from = songs.get(pos).and_then(|i| self.tracks.get(*i)).cloned();
+        let from = from.as_ref().map(|s| s.path.as_path());
+        // Unwanted songs are heard only when they are picked themselves.
+        let songs = songs.iter().map(|&i| self.tracks[i].clone()).filter(|s| from == Some(&s.path) || !is_unwanted(s)).collect();
+        self.queue.fill(songs, from);
+        self.queue.save();
+        self.start(self.queue.pos);
     }
 
-    /// Starts a song from its beginning, on the current output.
-    fn start(&mut self, idx: usize) {
-        let Some(path) = self.tracks.get(idx).map(|t| t.path.clone()) else { return };
-        self.start_bookkeeping(idx);
+    /// Starts a song of the queue from its beginning, on the current output.
+    fn start(&mut self, pos: usize) {
+        self.queue.go_to(pos);
+        let Some(path) = self.queue.current().map(|t| t.path.clone()) else { return };
+        // What isn't wanted any more needn't be fetched.
+        let coming = self.coming.as_ref().map(|s| s.path.clone());
+        self.fetching.retain(|p, handle| match handle {
+            Some(_) if *p == path || Some(p) == coming.as_ref() => true,
+            Some(handle) => {
+                handle.abort();
+                false
+            }
+            None => false,
+        });
+        if !stream::is_here(&path) {
+            self.stop();
+            self.waiting = true;
+            self.current = self.place_of(&path);
+            if let Some(song) = self.queue.current().cloned() {
+                self.info(format!("“{}” is on its way from YouTube…", song.title));
+                self.duration = song.duration;
+                self.publish_track_mpris(&song, None);
+                self.fetch(song);
+            }
+            return;
+        }
+        self.waiting = false;
+        self.start_bookkeeping();
         match self.output {
             Output::Laptop => self.player.send(AudioCommand::Play(path)),
             Output::Phone => {
@@ -823,66 +1072,309 @@ impl App {
         }
     }
 
-    fn pick_shuffle_next(&self) -> Option<usize> {
-        if !self.shuffle || self.queue.len() < 2 {
-            return None;
+    /// Has a song brought from YouTube, to be played.
+    fn fetch(&mut self, song: SongRef) {
+        let path = song.path.clone();
+        if self.fetching.contains_key(&path) {
+            return;
         }
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        loop {
-            let i = self.queue[rng.gen_range(0..self.queue.len())];
-            if Some(i) != self.current {
-                return Some(i);
+        let (jobs, done) = (self.jobs.clone(), path.clone());
+        let task = self.rt.spawn(async move {
+            let _ = jobs.send(Job::Fetched(done, stream::fetch(song).await));
+        });
+        self.fetching.insert(path, Some(task.abort_handle()));
+    }
+
+    /// Songs that aren't in the library, as far as they are new.
+    fn add_guests(&mut self, songs: &[SongRef]) -> Vec<usize> {
+        let places = songs
+            .iter()
+            .map(|s| {
+                self.place_of(&s.path).unwrap_or_else(|| {
+                    self.tracks.push(s.clone());
+                    self.guests += 1;
+                    self.tracks.len() - 1
+                })
+            })
+            .collect();
+        self.tell_library();
+        places
+    }
+
+    /// Plays one song, wherever it has to come from.
+    fn play_song(&mut self, song: SongRef) {
+        if self.state == PlaybackState::Playing && !stream::is_here(&song.path) {
+            self.info(format!("“{}” starts in a few seconds", song.title));
+            self.fetching.retain(|_, handle| handle.is_some());
+            self.coming = Some(song.clone());
+            return self.fetch(song);
+        }
+        let songs = self.add_guests(&[song]);
+        self.play_from(songs, 0);
+    }
+
+    /// Plays the selected YouTube result without adding it to the library.
+    pub fn youtube_play(&mut self) {
+        if self.find_wanted(false) {
+            return;
+        }
+        let Some(Modal::YouTube(d)) = &self.modal else { return };
+        let Some(r) = d.results.get(d.cursor) else { return };
+        match stream::songs(std::slice::from_ref(r), self.library()).pop() {
+            Some(song) if d.release => {
+                let songs = stream::songs(&d.results, self.library());
+                let at = songs.iter().position(|s| s.path == song.path).unwrap_or(0);
+                let songs = self.add_guests(&songs);
+                self.play_from(songs, at);
+            }
+            Some(song) => self.play_song(song),
+            None => self.error("That's too long to be a song"),
+        }
+    }
+
+    pub fn show_listening(&mut self, period: crate::history::Period) {
+        self.modal = Some(Modal::Listening(period, crate::history::figures(period, &self.tracks)));
+    }
+
+    /// Plays songs that go with the selected or the playing one.
+    pub fn radio(&mut self) {
+        let Some(song) = self.selected_track().or(self.current).map(|i| self.tracks[i].clone()) else { return self.info("Select a song first") };
+        if song.yt_id.is_none() {
+            return self.info("Only songs from YouTube have songs that go with them");
+        }
+        self.info(format!("Looking for songs that go with “{}”…", song.title));
+        self.look_for_more(song, true);
+    }
+
+    fn look_for_more(&mut self, song: SongRef, now: bool) {
+        let (library, jobs) = (self.library().to_vec(), self.jobs.clone());
+        self.rt.spawn(async move {
+            let _ = jobs.send(Job::Radio(stream::radio(song, library).await, now));
+        });
+    }
+
+    /// The queue as it was when the player was closed, ready to go on.
+    fn carry_on(&mut self) {
+        let by_path: HashMap<&Path, &SongRef> = self.tracks.iter().map(|s| (s.path.as_path(), s)).collect();
+        let Some(at) = self.queue.load(|p| by_path.get(p).copied().cloned().or_else(|| stream::remember(p))) else { return };
+        let guests: Vec<SongRef> = self.queue.songs.iter().filter(|s| stream::is_guest(&s.path)).cloned().collect();
+        self.add_guests(&guests);
+        let Some(song) = self.queue.current().cloned() else { return };
+        if !stream::is_here(&song.path) {
+            self.current = self.place_of(&song.path);
+            return;
+        }
+        self.player.send(AudioCommand::Load(song.path.clone(), at));
+        self.listening.begin(&song, false);
+        self.current = self.place_of(&song.path);
+        (self.position, self.duration, self.state) = (at, song.duration, PlaybackState::Paused);
+        self.lyrics_offset = crate::persist::lyrics_offset(&song.path);
+        self.ensure_lyrics();
+        self.load_cover(&song.path);
+        self.send_mpris(MprisUpdate::Shuffle(self.queue.shuffle));
+        self.send_mpris(MprisUpdate::Loop(self.loop_status()));
+        self.publish_track_mpris(&song, None);
+        self.send_mpris(MprisUpdate::Status(PlaybackStatus::Paused));
+    }
+
+    /// Once per frame: the position, what the sound engine should know, and
+    /// what was listened to.
+    fn keep_time(&mut self) {
+        if self.output == Output::Laptop && self.state != PlaybackState::Stopped {
+            let clock = &self.player.clock;
+            self.position = clock.position();
+            if clock.duration() > Duration::ZERO {
+                self.duration = clock.duration();
+            }
+        }
+        if let Some(order) = self.queue.news(self.sleep == Some(Sleep::EndOfSong)) {
+            self.player.send(order);
+        }
+        // The next one, if it still has to come from YouTube.
+        let next = self.queue.after(true).filter(|_| self.state == PlaybackState::Playing).and_then(|i| self.queue.songs.get(i));
+        if let Some(next) = next.filter(|s| !self.fetching.contains_key(&s.path) && !stream::is_here(&s.path)).cloned() {
+            self.fetch(next);
+        }
+        if let Some(song) = self.listening.just_counted() {
+            if !stream::is_guest(&song.path) {
+                crate::persist::increment_play_count(song.path.clone());
+            }
+            self.failed = 0;
+        }
+        if self.state == PlaybackState::Playing && self.kept.elapsed() > Duration::from_secs(5) {
+            self.kept = Instant::now();
+            self.queue.save_place(self.position);
+        }
+        if let Some(Sleep::At(at)) = self.sleep.filter(|_| self.state == PlaybackState::Playing) {
+            match self.output {
+                Output::Laptop if Instant::now() + SLEEPY >= at && !self.fading => {
+                    self.fading = true;
+                    self.player.send(AudioCommand::FadeOut(SLEEPY));
+                }
+                Output::Phone if Instant::now() >= at => {
+                    self.sleep = None;
+                    self.pause();
+                }
+                _ => {}
             }
         }
     }
 
-    /// The song that follows the current one at its end, if any.
-    pub fn up_next(&self) -> Option<usize> {
-        let cur = self.current?;
-        if self.repeat {
-            return Some(cur);
-        }
-        if self.shuffle {
-            return self.shuffle_next;
-        }
-        self.queue.get(self.queue_pos + 1).copied()
+    fn set_state(&mut self, state: PlaybackState) {
+        self.listening.set_playing(state == PlaybackState::Playing);
+        self.state = state;
     }
 
-    /// Where Next goes: like `up_next`, but ignoring repeat and wrapping
-    /// around at the end of the list.
-    pub fn skip_target(&self) -> Option<usize> {
-        if self.shuffle {
-            self.shuffle_next
-        } else if self.queue.is_empty() {
-            None
-        } else {
-            Some(self.queue[(self.queue_pos + 1) % self.queue.len()])
+    fn place_of(&self, path: &Path) -> Option<usize> {
+        self.tracks.iter().position(|t| t.path == path)
+    }
+
+    /// The queue's songs as they are named now.
+    fn renew_queue(&mut self) {
+        let by_path: HashMap<&Path, &SongRef> = self.tracks.iter().map(|s| (s.path.as_path(), s)).collect();
+        // (Songs from YouTube that are in the library now become its own.)
+        let own = &self.tracks[..self.tracks.len() - self.guests];
+        let by_id: HashMap<&str, &SongRef> = own.iter().filter_map(|s| Some((s.yt_id.as_deref()?, s))).collect();
+        self.queue.renew(|p| by_id.get(stream::id_of(p).unwrap_or_default()).or_else(|| by_path.get(p)).copied().cloned());
+    }
+
+    fn queue_changed(&mut self) {
+        self.queue.save();
+        self.queue.save_place(self.position);
+        if self.source == Source::Nav(Nav::Queue) {
+            self.refresh_items();
         }
+    }
+
+    fn loop_status(&self) -> LoopStatus {
+        match self.queue.repeat {
+            Repeat::Off => LoopStatus::None,
+            Repeat::All => LoopStatus::Playlist,
+            Repeat::One => LoopStatus::Track,
+        }
+    }
+
+    /// The song that follows the current one at its end, if any.
+    pub fn up_next(&self) -> Option<&SongRef> {
+        self.queue.after(true).filter(|_| self.sleep != Some(Sleep::EndOfSong)).and_then(|i| self.queue.songs.get(i))
     }
 
     pub fn next(&mut self) {
-        match self.skip_target() {
+        match self.queue.after(false) {
             Some(i) => self.start(i),
             None => self.play_selected_or_resume(),
         }
     }
 
     pub fn previous(&mut self) {
-        if self.position > Duration::from_secs(3) || self.queue.is_empty() {
-            self.seek_to(Duration::ZERO);
-            return;
+        match self.queue.before() {
+            Some(i) if self.position <= Duration::from_secs(3) && self.queue.songs.len() > 1 => self.start(i),
+            _ => self.seek_to(Duration::ZERO),
         }
-        let pos = (self.queue_pos + self.queue.len() - 1) % self.queue.len();
-        let idx = self.queue[pos];
-        self.start(idx);
     }
 
     fn on_track_ended(&mut self) {
-        match self.up_next() {
+        let sleeps = self.sleep.take_if(|s| *s == Sleep::EndOfSong).is_some();
+        match self.queue.after(true).filter(|_| !sleeps) {
             Some(i) => self.start(i),
             None => self.stop(),
         }
+    }
+
+    /// Puts the selected song into the queue: right after this one, or last.
+    pub fn enqueue(&mut self, next: bool) {
+        let Some(song) = self.selected_track().map(|i| self.tracks[i].clone()) else { return self.info("Select a song first") };
+        let title = song.title.clone();
+        if next {
+            self.queue.play_next(vec![song]);
+        } else {
+            self.queue.add(vec![song]);
+        }
+        self.queue_changed();
+        self.info(if next { format!("“{title}” plays next") } else { format!("“{title}” added to the queue") });
+    }
+
+    /// Moves what is selected up or down: a playlist, or a song of one or of
+    /// what plays next.
+    pub fn move_selected(&mut self, by: isize) {
+        if self.pane == Pane::Nav {
+            let to = self.nav_cursor as isize + by;
+            if let (Some(Nav::Playlist(name)), Some(Nav::Playlist(there))) = (self.nav.get(self.nav_cursor), self.nav.get(to.max(0) as usize)) {
+                crate::persist::move_playlist(name, there);
+                self.rebuild_nav();
+            }
+            return;
+        }
+        let (Some(name), true) = (self.current_playlist(), self.query.text.is_empty()) else { return self.move_in_queue(by) };
+        let to = self.cursor as isize + by;
+        let Items::Tracks(songs) = &self.items else { return };
+        if let (Some(&song), Some(&there)) = (songs.get(self.cursor), songs.get(to.max(0) as usize).filter(|_| to >= 0)) {
+            let (song, there) = (self.tracks[song].path.clone(), self.tracks[there].path.clone());
+            crate::persist::move_in_playlist(&name, &[song], &there, by > 0);
+            self.refresh_items();
+            self.cursor = to as usize;
+        }
+    }
+
+    fn move_in_queue(&mut self, by: isize) {
+        let (from, to) = (self.cursor, self.cursor as isize + by);
+        if self.source == Source::Nav(Nav::Queue) && from > 0 && to > 0 && (to as usize) < self.items.len() {
+            self.queue.move_to(self.queue.pos + from, self.queue.pos + to as usize);
+            self.cursor = to as usize;
+            self.queue_changed();
+        }
+    }
+
+    pub fn remove_from_queue(&mut self) {
+        if self.source == Source::Nav(Nav::Queue) && self.cursor > 0 {
+            self.queue.remove(self.queue.pos + self.cursor);
+            self.queue_changed();
+        }
+    }
+
+    /// The selected song isn't to be played any more, or again.
+    pub fn toggle_unwanted(&mut self) {
+        let Some(song) = self.selected_track().or(self.current).map(|i| self.tracks[i].clone()) else { return };
+        let on = !is_unwanted(&song);
+        let title = &song.title;
+        self.info(if on { format!("“{title}” won't be played any more, unless you pick it") } else { format!("“{title}” is played again") });
+        self.set_unwanted(&song, on);
+    }
+
+    fn set_unwanted(&mut self, song: &Song, on: bool) {
+        crate::queue::set_unwanted(std::slice::from_ref(&song.path), (!on).then_some(song.artist.as_str()), on);
+        if on {
+            let playing = self.current_track().map(|t| t.path.clone());
+            self.queue.forget(|s| s.path == song.path && Some(&s.path) != playing.as_ref());
+            self.queue_changed();
+            if playing.as_ref() == Some(&song.path) && self.state == PlaybackState::Playing {
+                self.next();
+            }
+        }
+    }
+
+    /// The next choice of the sleep timer.
+    pub fn turn_sleep(&mut self) {
+        let left = |at: Instant| at.saturating_duration_since(Instant::now()).as_secs() / 60;
+        let next = match self.sleep {
+            None => Some(15),
+            Some(Sleep::At(at)) => [30, 45, 60, 90].into_iter().find(|m| *m > left(at) + 1),
+            Some(Sleep::EndOfSong) => None,
+        };
+        let was_minutes = matches!(self.sleep, Some(Sleep::At(_)));
+        self.sleep = match next {
+            Some(m) => Some(Sleep::At(Instant::now() + Duration::from_secs(m * 60))),
+            None if was_minutes => Some(Sleep::EndOfSong),
+            None => None,
+        };
+        if std::mem::take(&mut self.fading) && self.state == PlaybackState::Playing {
+            self.player.send(AudioCommand::Resume);
+        }
+        self.info(match self.sleep {
+            None => "Sleep timer off".to_string(),
+            Some(Sleep::EndOfSong) => "The music stops after this song".into(),
+            Some(Sleep::At(at)) => format!("The music stops in {} minutes", left(at) + 1),
+        });
     }
 
     pub fn stop(&mut self) {
@@ -891,6 +1383,8 @@ impl App {
             phone.command(crate::phone::Cmd::Pause);
         }
         self.state = PlaybackState::Stopped;
+        self.waiting = false;
+        self.listening.end();
         self.position = Duration::ZERO;
         self.send_mpris(MprisUpdate::Status(PlaybackStatus::Stopped));
     }
@@ -909,10 +1403,12 @@ impl App {
         match self.state {
             PlaybackState::Playing => self.pause(),
             PlaybackState::Paused => self.resume(),
-            PlaybackState::Stopped => match self.current {
-                Some(i) => self.start(i),
-                None => self.play_selected_or_resume(),
-            },
+            PlaybackState::Stopped if self.waiting => {
+                self.waiting = false;
+                self.info("Stopped");
+            }
+            PlaybackState::Stopped if self.queue.current().is_some() => self.start(self.queue.pos),
+            PlaybackState::Stopped => self.play_selected_or_resume(),
         }
     }
 
@@ -928,7 +1424,8 @@ impl App {
                 }
             }
         }
-        self.state = PlaybackState::Paused;
+        self.set_state(PlaybackState::Paused);
+        self.queue.save_place(self.position);
         self.send_mpris(MprisUpdate::Status(PlaybackStatus::Paused));
     }
 
@@ -944,7 +1441,7 @@ impl App {
                 }
             }
         }
-        self.state = PlaybackState::Playing;
+        self.set_state(PlaybackState::Playing);
         self.send_mpris(MprisUpdate::Status(PlaybackStatus::Playing));
     }
 
@@ -984,24 +1481,28 @@ impl App {
     }
 
     pub fn toggle_shuffle(&mut self) {
-        self.shuffle = !self.shuffle;
-        self.shuffle_next = self.pick_shuffle_next();
-        self.send_mpris(MprisUpdate::Shuffle(self.shuffle));
-        self.info(if self.shuffle { "Shuffle on" } else { "Shuffle off" });
+        self.queue.set_shuffle(!self.queue.shuffle);
+        self.queue_changed();
+        self.send_mpris(MprisUpdate::Shuffle(self.queue.shuffle));
+        self.info(if self.queue.shuffle { "Shuffle on" } else { "Shuffle off" });
     }
 
     pub fn toggle_repeat(&mut self) {
-        self.repeat = !self.repeat;
-        let status = if self.repeat { LoopStatus::Track } else { LoopStatus::None };
-        self.send_mpris(MprisUpdate::Loop(status));
-        self.info(if self.repeat { "Repeat this song on" } else { "Repeat off" });
+        self.queue.repeat = self.queue.repeat.turn();
+        self.queue_changed();
+        self.send_mpris(MprisUpdate::Loop(self.loop_status()));
+        self.info(match self.queue.repeat {
+            Repeat::Off => "Repeat off",
+            Repeat::All => "Repeating all songs",
+            Repeat::One => "Repeating this song",
+        });
     }
 
     pub fn toggle_like(&mut self) {
         let Some(idx) = self.selected_track().or(self.current) else { return };
         let path = self.tracks[idx].path.clone();
         let liked = crate::persist::toggle_favorite(path);
-        self.tracks[idx].track.liked = liked;
+        Arc::make_mut(&mut self.tracks[idx]).track.liked = liked;
         let title = self.tracks[idx].title.clone();
         self.info(if liked { format!("Liked “{title}”") } else { format!("Unliked “{title}”") });
         if matches!(self.source, Source::Nav(Nav::Liked)) {
@@ -1024,17 +1525,38 @@ impl App {
             return; // the laptop's player is idle while the phone plays
         }
         match ev {
-            AudioEvent::Playing => self.state = PlaybackState::Playing,
-            AudioEvent::Paused => self.state = PlaybackState::Paused,
-            AudioEvent::Stopped => {}
-            AudioEvent::Progress { position, duration } => {
-                self.position = position;
-                if duration > Duration::ZERO {
-                    self.duration = duration;
+            AudioEvent::Advanced(path) => match self.queue.after(true).filter(|i| self.queue.songs[*i].path == path) {
+                Some(i) => {
+                    self.queue.go_to(i);
+                    self.start_bookkeeping();
+                }
+                // (The queue changed at the last moment.)
+                None => self.on_track_ended(),
+            },
+            AudioEvent::TrackEnded => self.on_track_ended(),
+            AudioEvent::Failed(e) => {
+                let title = self.current_track().map(|t| t.title.clone()).unwrap_or_default();
+                self.error(format!("Can't play “{title}”: {e}"));
+                // On to the next, unless none of them can be played.
+                self.failed += 1;
+                let on = self.failed < self.queue.songs.len() && self.queue.repeat != Repeat::One;
+                if on && !crate::youtube::is_shut(&e) {
+                    self.on_track_ended();
+                } else if let Some(i) = self.queue.next_here().filter(|_| on) {
+                    self.start(i);
+                } else {
+                    self.failed = 0;
+                    self.stop();
                 }
             }
-            AudioEvent::Error(e) => self.error(format!("Playback: {e}")),
-            AudioEvent::TrackEnded => self.on_track_ended(),
+            AudioEvent::Silent => {
+                if self.state == PlaybackState::Playing && matches!(self.sleep, Some(Sleep::At(_))) {
+                    self.sleep = None;
+                    self.fading = false;
+                    self.pause();
+                }
+            }
+            AudioEvent::Error(e) => self.error(format!("There is no sound: {e}")),
         }
     }
 
@@ -1053,12 +1575,13 @@ impl App {
 
     fn publish_initial_mpris(&self) {
         self.send_mpris(MprisUpdate::Volume(self.volume as f64));
-        self.send_mpris(MprisUpdate::Shuffle(self.shuffle));
-        self.send_mpris(MprisUpdate::Loop(if self.repeat { LoopStatus::Track } else { LoopStatus::None }));
+        self.send_mpris(MprisUpdate::Shuffle(self.queue.shuffle));
+        self.send_mpris(MprisUpdate::Loop(self.loop_status()));
         self.send_mpris(MprisUpdate::Status(PlaybackStatus::Stopped));
     }
 
     fn publish_track_mpris(&self, track: &Song, art_url: Option<String>) {
+        crate::discord::now(track);
         self.send_mpris(MprisUpdate::Metadata {
             title: track.title.clone(),
             artist: display_artist(track),
@@ -1083,6 +1606,24 @@ impl App {
             MprisCommand::Next => self.next(),
             MprisCommand::Previous => self.previous(),
             MprisCommand::Stop => self.stop(),
+            MprisCommand::SeekTo(to) => self.seek_to(to),
+            MprisCommand::SeekBy(secs) => self.seek_by(secs as f64),
+            MprisCommand::Volume(v) => self.volume_by(v - self.volume),
+            MprisCommand::Shuffle(on) => {
+                if on != self.queue.shuffle {
+                    self.toggle_shuffle();
+                }
+            }
+            MprisCommand::Loop(l) => {
+                self.queue.repeat = match l {
+                    LoopStatus::None => Repeat::Off,
+                    LoopStatus::Track => Repeat::One,
+                    LoopStatus::Playlist => Repeat::All,
+                };
+                self.queue_changed();
+                self.send_mpris(MprisUpdate::Loop(l));
+            }
+            MprisCommand::Raise => {}
         }
     }
 
@@ -1121,7 +1662,7 @@ impl App {
     /// Looks up the playing song's video, if videos are switched on.
     fn find_video(&mut self) {
         self.screen.blank();
-        self.video_retried = false;
+        self.video_retries = 0;
         if self.video_on {
             self.look_up_video();
         }
@@ -1176,12 +1717,16 @@ impl App {
         let wait = self.screen.tick();
         if let Some(e) = self.screen.take_error() {
             match self.current_track().and_then(|t| t.yt_id.clone()) {
-                Some(id) if !self.video_retried => {
-                    self.video_retried = true;
+                Some(id) => {
                     crate::video::forget(&id);
-                    self.look_up_video();
+                    self.video_retries += 1;
+                    if self.video_retries < crate::video::TRIES {
+                        self.look_up_video();
+                    } else {
+                        self.video = Video::Missing(e);
+                    }
                 }
-                _ => self.video = Video::Missing(e),
+                None => self.video = Video::Missing(e),
             }
         }
         wait.map_or(calm, |w| w.min(calm))
@@ -1190,7 +1735,7 @@ impl App {
     // ── Lyrics ───────────────────────────────────────────────────────────────
 
     pub fn current_track(&self) -> Option<&Song> {
-        self.current.and_then(|i| self.tracks.get(i))
+        self.current.and_then(|i| self.tracks.get(i)).map(|t| &**t)
     }
 
     /// The playing song's lyric lines, and whether they are timed.
@@ -1212,6 +1757,69 @@ impl App {
                 let _ = jobs.send(Job::Lyrics(job.run().await));
             });
         }
+    }
+
+    /// Opens the dialog to choose the playing song's lyrics.
+    pub fn open_other_lyrics(&mut self) {
+        let Some((song, title)) = self.current_track().map(|t| (Query::from(&t.track), t.title.clone())) else { return self.info("Play a song first") };
+        let input = Input::new(crate::lyrics::search_words(&song));
+        self.modal = Some(Modal::Lyrics(LyricsDialog { song, title, input, found: Vec::new(), cursor: 0, typing: true, message: "", asked: String::new() }));
+        if crate::config::get().lyrics_online {
+            self.search_lyrics();
+        }
+    }
+
+    pub fn search_lyrics(&mut self) {
+        let Some(Modal::Lyrics(d)) = &mut self.modal else { return };
+        if d.input.text.trim().is_empty() {
+            return;
+        }
+        (d.found, d.cursor, d.message, d.asked) = (Vec::new(), 0, "Looking…", d.input.text.clone());
+        let (song, words, jobs) = (d.song.clone(), d.input.text.clone(), self.jobs.clone());
+        self.rt.spawn(async move {
+            let _ = jobs.send(Job::LyricsFound(words.clone(), crate::lyrics::offers_for(song, words).await));
+        });
+    }
+
+    pub fn choose_lyrics(&mut self) {
+        let Some(Modal::Lyrics(d)) = &self.modal else { return };
+        let Some(offer) = d.found.get(d.cursor) else { return };
+        crate::lyrics::choose(&d.song.path, offer);
+        self.took_lyrics();
+    }
+
+    pub fn paste_lyrics(&mut self, text: &str) {
+        let Some(Modal::Lyrics(d)) = &self.modal else { return };
+        if crate::lyrics::choose_text(&d.song.path, text) {
+            self.took_lyrics();
+        } else {
+            self.error("That doesn't look like lyrics");
+        }
+    }
+
+    fn took_lyrics(&mut self) {
+        let Some(Modal::Lyrics(d)) = self.modal.take() else { return };
+        // (The others were timed differently.)
+        crate::persist::set_lyrics_offset(d.song.path.clone(), 0.0);
+        if self.current_track().is_some_and(|t| t.path == d.song.path) {
+            self.lyrics_offset = 0.0;
+        }
+        self.read_lyrics_again(&d.song.path);
+        self.info(format!("“{}” has these lyrics from now on", d.title));
+    }
+
+    /// Forgets the lyrics that were chosen, and finds some by itself again.
+    pub fn usual_lyrics(&mut self) {
+        let Some(Modal::Lyrics(d)) = self.modal.take() else { return };
+        crate::lyrics::look_again(&d.song.path);
+        self.read_lyrics_again(&d.song.path);
+        self.info("Looking for its lyrics again");
+    }
+
+    fn read_lyrics_again(&mut self, path: &Path) {
+        self.book.forget(path);
+        self.lyrics_rev += 1;
+        self.ensure_lyrics();
     }
 
     pub fn toggle_lyrics(&mut self) {
@@ -1285,6 +1893,17 @@ impl App {
                 self.lyrics_rev += 1;
                 self.ensure_lyrics();
             }
+            Job::LyricsFound(words, found) => {
+                let Some(Modal::Lyrics(d)) = self.modal.as_mut().filter(|m| matches!(m, Modal::Lyrics(d) if d.asked == words)) else { return };
+                match found {
+                    Ok(found) if found.is_empty() => d.message = "Nothing for these words. Try the title alone, or its name in its own language. Lyrics copied elsewhere can be pasted here.",
+                    Ok(found) => (d.found, d.typing, d.message) = (found, false, ""),
+                    Err(e) => {
+                        d.message = "They couldn't be looked for.";
+                        self.error(e);
+                    }
+                }
+            }
             Job::Video(id, found) => {
                 if self.current_track().and_then(|t| t.yt_id.as_ref()) != Some(&id) {
                     return;
@@ -1295,7 +1914,7 @@ impl App {
                     Err(e) => Video::Missing(e),
                 };
                 // The next song's links, so that its video starts at once.
-                if let Some(next) = self.up_next().and_then(|i| self.tracks[i].yt_id.clone()) {
+                if let Some(next) = self.up_next().and_then(|s| s.yt_id.clone()) {
                     self.rt.spawn(async move { crate::video::info(&next).await.map(|_| ()) });
                 }
             }
@@ -1317,6 +1936,54 @@ impl App {
                     }
                 }
             }
+            Job::Outputs(all) => self.outputs = all,
+            Job::Indexed(index) => {
+                self.index = Arc::new(index);
+                if let Some(phone) = &self.phone {
+                    phone.set_index(self.index.clone());
+                }
+                self.refresh_items();
+            }
+            Job::Fetched(path, result) => {
+                let awaited = self.waiting && self.queue.current().is_some_and(|s| s.path == path);
+                self.fetching.insert(path.clone(), None);
+                let coming = self.coming.take_if(|s| s.path == path);
+                match (result, coming) {
+                    (Ok(()), coming) => {
+                        self.fetching.remove(&path);
+                        match coming {
+                            Some(song) => self.play_song(song),
+                            None if awaited => self.start(self.queue.pos),
+                            None => {}
+                        }
+                    }
+                    (Err(e), Some(_)) => self.error(format!("It can't be played: {e}")),
+                    (Err(e), None) if awaited => self.on_audio(AudioEvent::Failed(e)),
+                    // It is tried again when its turn comes.
+                    (Err(_), None) => {}
+                }
+            }
+            Job::Radio(Ok(songs), now) => {
+                let playing = self.current_track().map(|t| t.path.clone());
+                if now && (self.state != PlaybackState::Playing || playing.as_ref() != songs.first().map(|s| &s.path)) {
+                    let songs = self.add_guests(&songs);
+                    return self.play_from(songs, 0);
+                }
+                // The song goes on, others follow.
+                if now {
+                    self.queue.clear_rest();
+                }
+                let songs: Vec<SongRef> = songs.into_iter().filter(|s| !is_unwanted(s) && !self.queue.songs.iter().any(|q| q.path == s.path)).collect();
+                self.add_guests(&songs);
+                self.info(format!("{} songs up next", songs.len()));
+                self.queue.add(songs);
+                self.queue_changed();
+            }
+            Job::Radio(Err(e), now) => {
+                if now {
+                    self.error(format!("Couldn't find any: {e}"));
+                }
+            }
             Job::YtResults(id, result) => {
                 if let Some(Modal::YouTube(d)) = &mut self.modal {
                     if d.search_id == id {
@@ -1335,6 +2002,21 @@ impl App {
                     }
                 }
                 self.youtube_preview();
+            }
+            Job::WantedFound(name, row, keep, found) => self.wanted_found(name, row, keep, found),
+            Job::Newer(n) => {
+                self.info(format!("Version {} is out: {}", n.version, n.link));
+                self.status.until = Some(Instant::now() + Duration::from_secs(20));
+            }
+            Job::Releases(of, found) => {
+                let library = self.library().to_vec();
+                if let Some(Modal::Releases(l)) = self.modal.as_mut().filter(|m| matches!(m, Modal::Releases(l) if l.of == of)) {
+                    match found {
+                        Ok(all) if all.is_empty() => l.message = "Apple's music catalogue has nothing of theirs.".into(),
+                        Ok(all) => l.all = all.into_iter().map(|r| (r.clone(), r.is_in(&library))).collect(),
+                        Err(e) => l.message = format!("Couldn't ask the music catalogue: {e}"),
+                    }
+                }
             }
             Job::YtResolved(id, result) => {
                 let still = matches!(&self.modal, Some(Modal::YouTube(d)) if d.search_id == id);
@@ -1357,10 +2039,14 @@ impl App {
                     }
                 }
             }
-            Job::YtChecked(err) => {
-                if let (Some(err), Some(Modal::YouTube(_))) = (err, &self.modal) {
-                    self.modal = None;
-                    self.error(err);
+            Job::ToolsHere(done) => {
+                self.getting_tools = false;
+                if let Some(Modal::YouTube(d)) = &mut self.modal {
+                    d.message = None;
+                }
+                match done {
+                    Ok(()) => self.info("Ready: songs from YouTube work now"),
+                    Err(e) => self.error(e),
                 }
             }
             Job::YtPreview(id, img) => {
@@ -1389,12 +2075,24 @@ impl App {
                 if let Some(job) = &mut self.import_job {
                     match result {
                         Ok(_) => job.done += 1,
+                        // The others wait in the playlist.
+                        Err(e) if crate::youtube::is_shut(&e) => {
+                            job.failed += 1 + job.pending.len();
+                            job.pending.clear();
+                            job.why = format!(": {e}");
+                        }
                         Err(_) => job.failed += 1,
                     }
                 }
                 self.import_next();
             }
             Job::Scanned(tracks, why) => self.on_scanned(tracks, why),
+            Job::FolderLooked(changed) => {
+                self.folder_checked = Some(Instant::now());
+                if changed {
+                    self.rescan(Rescan::Noticed);
+                }
+            }
             Job::LookedUp(result) => {
                 self.looking_up = false;
                 self.rename_songs();
@@ -1410,12 +2108,8 @@ impl App {
     // ── YouTube ──────────────────────────────────────────────────────────────
 
     pub fn open_youtube(&mut self) {
-        // yt-dlp is checked in the background: the dialog opens at once.
-        let jobs = self.jobs.clone();
-        self.rt.spawn(async move {
-            let err = tokio::task::spawn_blocking(|| crate::youtube::preflight(&crate::config::get())).await.ok().flatten();
-            let _ = jobs.send(Job::YtChecked(err));
-        });
+        let size = crate::tools::size(&crate::tools::missing()).unwrap_or(0);
+        let message = crate::youtube::preflight().map(|e| format!("{e}. Press Enter to fetch what is missing from its makers (about {size} MB)."));
         self.modal = Some(Modal::YouTube(YtDialog {
             input: Input::default(),
             results: Vec::new(),
@@ -1423,12 +2117,52 @@ impl App {
             typing: true,
             searching: false,
             search_id: 0,
-            message: None,
+            message,
             downloading: HashSet::new(),
             saved: HashSet::new(),
             list_title: None,
+            release: false,
+            wanted: None,
             preview: None,
         }));
+    }
+
+    /// Everything the selected artist, or the one of the selected or playing
+    /// song, brought out.
+    pub fn open_releases(&mut self) {
+        let artist = match &self.items {
+            Items::Groups(Group::Artist, all) => all.get(self.cursor).map(|(name, _)| name.clone()),
+            _ => self.selected_track().or(self.current).map(|i| self.tracks[i].artist.clone()),
+        };
+        let Some(artist) = artist.filter(|a| !a.is_empty()) else { return self.info("Select an artist or a song first") };
+        let songs = self.library().iter().filter(|s| crate::library::models::same_name(&s.artist, &artist)).cloned().collect();
+        self.modal = Some(Modal::Releases(ReleaseList { of: artist.clone(), all: Vec::new(), cursor: 0, message: "Looking for them…".into() }));
+        let jobs = self.jobs.clone();
+        self.rt.spawn(async move {
+            let found = crate::releases::of(artist.clone(), songs).await;
+            let _ = jobs.send(Job::Releases(artist, found));
+        });
+    }
+
+    /// Opens the selected release: its songs, as YouTube has them.
+    pub fn open_release(&mut self) {
+        let Some(Modal::Releases(l)) = &self.modal else { return };
+        let Some((r, _)) = l.all.get(l.cursor).cloned() else { return };
+        if !r.is_out() {
+            return self.info(format!("It comes out on {}", r.full_date()));
+        }
+        self.open_youtube();
+        self.yt_search_seq += 1;
+        let id = self.yt_search_seq;
+        let Some(Modal::YouTube(d)) = &mut self.modal else { return };
+        if d.message.is_some() {
+            return;
+        }
+        (d.input, d.typing, d.searching, d.search_id, d.release) = (Input::new(format!("{} {}", r.artist, r.name)), false, true, id, true);
+        let jobs = self.jobs.clone();
+        self.rt.spawn(async move {
+            let _ = jobs.send(Job::YtResults(id, crate::releases::on_youtube(&r).await));
+        });
     }
 
     /// Loads the large cover of the selected YouTube result.
@@ -1460,8 +2194,8 @@ impl App {
             return;
         };
         let links: HashMap<String, String> = d.results.iter().map(|r| (r.id.clone(), r.url.clone())).collect();
-        let rows: Vec<crate::playlist_io::Row> =
-            d.results.iter().map(|r| crate::playlist_io::Row { id: r.id.clone(), title: r.title.clone(), artist: r.uploader.clone() }).collect();
+        let rows: Vec<Row> =
+            d.results.iter().map(|r| Row { id: r.id.clone(), title: r.title.clone(), artist: r.uploader.clone(), ..Default::default() }).collect();
         self.modal = None;
         self.begin_import(stem, rows, move |r| links.get(&r.id).cloned().unwrap_or_default());
     }
@@ -1470,6 +2204,16 @@ impl App {
         self.yt_search_seq += 1;
         let id = self.yt_search_seq;
         let Some(Modal::YouTube(d)) = &mut self.modal else { return };
+        if crate::youtube::preflight().is_some() {
+            if !std::mem::replace(&mut self.getting_tools, true) {
+                d.message = Some("Fetching…".into());
+                let jobs = self.jobs.clone();
+                self.rt.spawn(async move {
+                    let _ = jobs.send(Job::ToolsHere(crate::tools::fetch().await));
+                });
+            }
+            return;
+        }
         let query = d.input.text.trim().to_string();
         if query.is_empty() {
             d.message = Some("Type something to search for".into());
@@ -1478,6 +2222,7 @@ impl App {
         d.searching = true;
         d.search_id = id;
         d.message = None;
+        (d.release, d.wanted) = (false, None);
         let (jobs, limit) = (self.jobs.clone(), crate::config::get().yt_search_results);
         if crate::youtube::looks_like_url(&query) {
             self.rt.spawn(async move {
@@ -1492,7 +2237,89 @@ impl App {
         });
     }
 
+    /// Songs of the opened playlist that the library doesn't have.
+    pub fn open_wanted(&mut self) {
+        let name = self.current_playlist().unwrap_or_default();
+        let rows = crate::persist::get(|db| db.wanted.get(&name).cloned()).unwrap_or_default();
+        if rows.is_empty() {
+            return self.info("This lists the songs of a playlist from elsewhere that you don't have yet");
+        }
+        self.open_youtube();
+        let Some(Modal::YouTube(d)) = &mut self.modal else { return };
+        if d.message.is_some() {
+            return;
+        }
+        d.message = Some(format!("Songs of “{name}” that aren't in your music yet"));
+        (d.typing, d.results) = (false, rows.iter().map(as_result).collect());
+        d.wanted = Some((name, rows));
+        self.youtube_preview();
+    }
+
+    /// Finds out which video the selected song is, if that isn't known.
+    fn find_wanted(&mut self, keep: bool) -> bool {
+        let Some(Modal::YouTube(d)) = &mut self.modal else { return false };
+        let Some((name, row)) = d.wanted.as_ref().and_then(|(name, rows)| Some((name.clone(), rows.get(d.cursor)?.clone()))) else { return false };
+        if !row.id.is_empty() {
+            return false;
+        }
+        d.message = Some(format!("Looking for “{}” on YouTube…", row.title));
+        let jobs = self.jobs.clone();
+        self.rt.spawn(async move {
+            let found = stream::find(row.clone()).await;
+            let _ = jobs.send(Job::WantedFound(name, row, keep, found));
+        });
+        true
+    }
+
+    fn wanted_found(&mut self, name: String, row: Row, keep: bool, found: Result<Row, String>) {
+        let found = match found {
+            Ok(found) => found,
+            Err(e) => {
+                if let Some(Modal::YouTube(d)) = &mut self.modal {
+                    d.message = Some(format!("“{}”: {e}", row.title));
+                }
+                return;
+            }
+        };
+        playlist_io::found(&name, &row, &found);
+        // It may have another name in the library.
+        let here = playlist_io::fill(self.library()) > 0;
+        if here {
+            self.refresh_items();
+            self.info(format!("“{}” was in your music already", row.title));
+        }
+        let Some(Modal::YouTube(d)) = &mut self.modal else { return };
+        let Some(i) = d.wanted.as_ref().and_then(|(_, rows)| rows.iter().position(|r| *r == row)) else { return };
+        let Some((_, rows)) = &mut d.wanted else { return };
+        d.message = None;
+        if here {
+            rows.remove(i);
+            d.results.remove(i);
+            d.cursor = d.cursor.min(d.results.len().saturating_sub(1));
+            return;
+        }
+        d.results[i] = as_result(&found);
+        rows[i] = found;
+        d.cursor = i;
+        self.youtube_preview();
+        if keep { self.youtube_download() } else { self.youtube_play() }
+    }
+
+    /// The playlist doesn't wait for the selected song any more.
+    pub fn forget_wanted(&mut self) {
+        let Some(Modal::YouTube(d)) = &mut self.modal else { return };
+        let i = d.cursor;
+        let Some((name, rows)) = d.wanted.as_mut().filter(|(_, rows)| i < rows.len()) else { return };
+        playlist_io::forget(name, &rows.remove(i));
+        d.results.remove(i);
+        d.cursor = i.min(d.results.len().saturating_sub(1));
+        self.youtube_preview();
+    }
+
     pub fn youtube_download(&mut self) {
+        if self.find_wanted(true) {
+            return;
+        }
         let Some(Modal::YouTube(d)) = &mut self.modal else { return };
         let Some(r) = d.results.get(d.cursor) else { return };
         if d.downloading.contains(&r.url) || d.saved.contains(&r.url) {
@@ -1558,6 +2385,7 @@ impl App {
             PlaylistPrompt::Export(name) => self.export_playlist(&name, &text),
             PlaylistPrompt::Import => self.import_playlist(&text),
             PlaylistPrompt::BotDir => self.set_bot_data_dir(&text),
+            PlaylistPrompt::DiscordApp => self.set_config(|c| (c.discord, c.discord_app) = (true, text.chars().filter(char::is_ascii_digit).collect())),
         }
     }
 
@@ -1599,7 +2427,7 @@ impl App {
         let dir = crate::config::expand_tilde(&self.bot_data_dir);
         match crate::bot_exchange::read_queue(&dir) {
             Ok((name, rows)) if !rows.is_empty() => {
-                self.begin_import(name, rows, |r| format!("https://www.youtube.com/watch?v={}", r.id))
+                self.begin_import(name, rows, |r| crate::youtube::link(&r.id))
             }
             Ok(_) => self.error("The Discord bot's queue is empty"),
             Err(e) => self.error(e),
@@ -1643,7 +2471,7 @@ impl App {
         let mut deleted = Vec::new();
         let mut errors = Vec::new();
         for (path, title) in &items {
-            let track = self.tracks.iter().map(|s| &s.track).find(|t| &t.path == path);
+            let track = self.library().iter().map(|s| &s.track).find(|t| &t.path == path);
             let (title, artist, yt_id) = track.map_or((title.as_str(), "", None), |t| (t.title.as_str(), t.artist.as_str(), t.yt_id.as_deref()));
             match crate::deleted::move_to_dump(path, title, artist, yt_id) {
                 Ok(_) => deleted.push(path.clone()),
@@ -1665,11 +2493,13 @@ impl App {
                 phone.command(crate::phone::Cmd::Pause);
             }
             self.state = crate::audio::PlaybackState::Stopped;
+            self.listening.end();
             self.current = None;
-            self.queue.clear();
-            self.queue_pos = 0;
+            self.queue.fill(Vec::new(), None);
         }
-        let remaining: Vec<Song> = self.tracks.iter().filter(|t| !deleted.contains(&t.path)).cloned().collect();
+        self.queue.forget(|s| deleted.contains(&s.path));
+        self.queue.save();
+        let remaining: Vec<SongRef> = self.tracks.iter().filter(|t| !deleted.contains(&t.path)).cloned().collect();
         self.on_scanned(remaining, Rescan::AfterDelete);
         let n = deleted.len();
         if let Some(e) = errors.first() {
@@ -1701,7 +2531,7 @@ impl App {
         let path = crate::config::expand_tilde(path);
         let paths = crate::persist::get(|db| db.playlists.get(name).cloned().unwrap_or_default());
         let tracks: Vec<&Track> = self.by_paths(&paths).into_iter().map(|i| &self.tracks[i].track).collect();
-        let csv = crate::playlist_io::to_csv(tracks);
+        let csv = playlist_io::to_csv(tracks);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).ok();
         }
@@ -1711,79 +2541,46 @@ impl App {
         }
     }
 
-    fn import_paths(&self, rows: &[crate::playlist_io::Row]) -> Vec<PathBuf> {
-        rows.iter()
-            .filter_map(|r| {
-                self.tracks.iter().map(|s| &s.track).find(|t| {
-                    if r.id.is_empty() {
-                        t.title.eq_ignore_ascii_case(&r.title) && t.artist.eq_ignore_ascii_case(&r.artist)
-                    } else {
-                        t.yt_id.as_deref() == Some(r.id.as_str())
-                    }
-                })
-            })
-            .map(|t| t.path.clone())
-            .collect()
-    }
-
     fn import_playlist(&mut self, path: &str) {
-        if self.import_job.is_some() {
-            self.error("An import is already running");
-            return;
-        }
         let path = crate::config::expand_tilde(path);
-        let rows = match std::fs::read_to_string(&path) {
-            Ok(text) => crate::playlist_io::parse_csv(&text),
-            Err(e) => {
-                self.error(format!("Couldn't read {}: {e}", path.display()));
-                return;
-            }
-        };
-        if rows.is_empty() {
-            self.error("No songs in that file");
-            return;
+        match playlist_io::open(&path) {
+            Ok(lists) => lists.into_iter().for_each(|l| self.begin_import(l.name, l.rows, |r| crate::youtube::link(&r.id))),
+            Err(e) => self.error(e),
         }
-        // Named after the file, never replacing an existing playlist.
-        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Imported".into());
-        self.begin_import(stem, rows, |r| format!("https://www.youtube.com/watch?v={}", r.id));
     }
 
-    /// Makes a playlist named after `stem` (never replacing one) from `rows`:
-    /// songs already in the library are added now, the rest are downloaded
-    /// one by one from `link(row)` and added when all are done.
-    fn begin_import(&mut self, stem: String, rows: Vec<crate::playlist_io::Row>, link: impl Fn(&crate::playlist_io::Row) -> String) {
-        if self.import_job.is_some() {
-            self.error("An import is already running");
-            return;
-        }
+    /// Makes a playlist named after `stem` (never replacing one) from `rows`.
+    /// Songs the library doesn't have are downloaded one by one from
+    /// `link(row)`, if it is known which videos they are.
+    fn begin_import(&mut self, stem: String, rows: Vec<Row>, link: impl Fn(&Row) -> String) {
         let existing: HashSet<String> = self.playlists().into_iter().collect();
         let name = (1..)
             .map(|n| if n == 1 { stem.clone() } else { format!("{stem} ({n})") })
             .find(|n| !existing.contains(n))
             .unwrap_or(stem);
-        let have: HashSet<&str> = self.tracks.iter().filter_map(|t| t.yt_id.as_deref()).collect();
+        let have: HashSet<&str> = self.library().iter().filter_map(|t| t.yt_id.as_deref()).collect();
         let mut queued = HashSet::new();
         let pending: VecDeque<String> = rows
             .iter()
             .filter(|r| !r.id.is_empty() && !have.contains(r.id.as_str()) && queued.insert(r.id.clone()))
             .map(&link)
             .collect();
-        let paths = self.import_paths(&rows);
-        let found = paths.len();
-        crate::persist::write(|db| {
-            db.playlists.insert(name.clone(), paths);
-        });
+        let (found, missing) = playlist_io::make(&name, rows, self.library());
+        let found = format!("{found} {}", if found == 1 { "song" } else { "songs" });
         self.rebuild_nav();
-        if pending.is_empty() {
-            self.info(format!("Imported “{name}” ({found} songs)"));
+        if pending.is_empty() || self.import_job.is_some() {
+            self.info(match missing {
+                0 => format!("Imported “{name}” ({found})"),
+                n => format!("Imported “{name}” ({found}). {n} more aren't in your music yet: open it and press W"),
+            });
             return;
         }
-        if crate::youtube::preflight(&crate::config::get()).is_some() {
-            self.error(format!("Imported “{name}” ({found} songs); install yt-dlp to download the {} missing", pending.len()));
+        if crate::youtube::preflight().is_some() {
+            self.error(format!("Imported “{name}” ({found}); to add the {} others, press y and fetch the YouTube programs", pending.len()));
             return;
         }
         let total = pending.len();
-        self.import_job = Some(ImportJob { name, rows, pending, total, done: 0, failed: 0 });
+        self.import_job = Some(ImportJob { name, pending, total, done: 0, failed: 0, why: String::new() });
         self.import_next();
     }
 
@@ -1806,15 +2603,11 @@ impl App {
 
     fn finish_import(&mut self) {
         let Some(job) = self.import_job.take() else { return };
-        let paths = self.import_paths(&job.rows);
-        let count = paths.len();
-        crate::persist::write(|db| {
-            db.playlists.insert(job.name.clone(), paths);
-        });
-        self.refresh_items();
+        // (They went into the playlist with the scan.)
+        let count = crate::persist::get(|db| db.playlists.get(&job.name).map_or(0, Vec::len));
         match job.failed {
             0 => self.info(format!("Imported “{}” ({count} songs)", job.name)),
-            n => self.error(format!("Imported “{}” ({count} songs; {n} couldn't be downloaded)", job.name)),
+            n => self.error(format!("Imported “{}” ({count} songs; {n} couldn't be downloaded{})", job.name, job.why)),
         }
         let _ = job.done;
     }
@@ -1855,7 +2648,7 @@ impl App {
             return;
         };
         let path = ed.path.clone();
-        let Some(t) = self.tracks.iter_mut().find(|t| t.path == path).map(|t| &mut t.track) else { return };
+        let Some(t) = self.tracks.iter_mut().find(|t| t.path == path).map(|t| &mut Arc::make_mut(t).track) else { return };
         // An album or genre left as it was stays as it is in the file.
         let typed = [f[2] != ed.shown[0], f[3] != ed.shown[1]];
         for (i, in_file) in [(2, &t.album), (3, &t.genre)] {
@@ -1883,10 +2676,32 @@ impl App {
 
     // ── Settings ─────────────────────────────────────────────────────────────
 
-    pub const SETTINGS: [&'static str; 7] =
-        ["Theme", "Visualiser", "Online lyrics", "Volume", "Bot data folder", "Look up albums and genres", "Deleted albums and genres"];
+    pub const SETTINGS: [&'static str; 21] = [
+        "Theme",
+        "Visualiser",
+        "Online lyrics",
+        "Volume",
+        "Bot data folder",
+        "Look up albums and genres",
+        "Deleted albums and genres",
+        "Play on",
+        "Songs flow into each other",
+        "Same loudness",
+        "Equaliser",
+        "Speed",
+        "Shuffle",
+        "When the queue is over",
+        "Carry on where I left off",
+        "Open to your phone from the start",
+        "Phone in the home network too",
+        "Show songs on your Discord profile",
+        "Discord Application ID",
+        "Tell me about new versions",
+        "Songs you have twice",
+    ];
 
     pub fn settings_value(&self, row: usize) -> String {
+        let cfg = crate::config::get();
         match row {
             0 => {
                 if self.theme_mode == "manual" {
@@ -1900,11 +2715,40 @@ impl App {
             3 => format!("{}%", (self.volume * 100.0).round()),
             4 => self.bot_data_dir.clone(),
             5 => if self.look_up { "on (Apple's music catalogue)" } else { "off" }.into(),
-            _ => {
+            6 => {
                 let names = catalog::deleted();
                 if names.is_empty() { "none".into() } else { names.join(", ") }
             }
+            7 if cfg.output.is_empty() => "the system's usual output".into(),
+            7 => self.outputs.iter().find(|(id, _)| *id == cfg.output).map_or("not connected".into(), |(_, name)| name.clone()),
+            8 if cfg.crossfade == 0.0 => "off".into(),
+            8 => format!("{:.0} s", cfg.crossfade),
+            9 => cfg.loudness.clone(),
+            10 if !cfg.equalizer => "off".into(),
+            10 => crate::audio::dsp::preset_name(&cfg.equalizer_bands).to_lowercase(),
+            11 => format!("{}×", cfg.speed),
+            12 => cfg.shuffle_style.clone(),
+            13 => if cfg.when_over == "more" { "go on with similar songs" } else { "stop" }.into(),
+            14 => if cfg.carry_on { "on" } else { "off" }.into(),
+            15 => if cfg.phone { "on" } else { "off (O connects it)" }.into(),
+            16 => if cfg.phone_wifi { "on" } else { "off (only with Tailscale)" }.into(),
+            17 => match crate::discord::state() {
+                _ if !cfg.discord => "off".into(),
+                _ if cfg.discord_app.is_empty() => "on (needs the ID below)".into(),
+                s if s.is_empty() => "on".into(),
+                s => s.to_lowercase(),
+            },
+            18 if cfg.discord_app.is_empty() => "make one at discord.com/developers".into(),
+            18 => cfg.discord_app.clone(),
+            19 => if cfg.updates { "on (asks GitHub)" } else { "off" }.into(),
+            _ => "look for them".into(),
         }
+    }
+
+    pub fn open_settings(&mut self) {
+        self.modal = Some(Modal::Settings(Settings { cursor: 0 }));
+        let jobs = self.jobs.clone();
+        self.rt.spawn_blocking(move || jobs.send(Job::Outputs(crate::audio::output::outputs())));
     }
 
     /// Changes a setting by one step (`dir` is ±1) and saves it.
@@ -1912,7 +2756,7 @@ impl App {
         match row {
             0 => {
                 let presets = crate::theme::AVAILABLE_PRESETS;
-                let mut choices = vec!["auto".to_string()];
+                let mut choices = vec!["auto".to_string(), crate::theme::OWN.to_string()];
                 choices.extend(presets.iter().map(|p| p.to_string()));
                 let now = if self.theme_mode == "manual" { self.theme_preset.clone() } else { "auto".into() };
                 let i = choices.iter().position(|c| *c == now).unwrap_or(0) as i32;
@@ -1932,9 +2776,59 @@ impl App {
                 return;
             }
             5 => self.look_up = !self.look_up,
-            _ => return,
+            15 | 16 => {
+                self.set_config(|c| if row == 15 { c.phone = !c.phone } else { c.phone_wifi = !c.phone_wifi });
+                self.restart_phone_server();
+                return;
+            }
+            _ => {
+                let outputs: Vec<String> = std::iter::once(String::new()).chain(self.outputs.iter().map(|(id, _)| id.clone())).collect();
+                return self.set_config(|c| match row {
+                    7 => turn(&mut c.output, &outputs, dir),
+                    8 => c.crossfade = (c.crossfade + dir as f32).clamp(0.0, 12.0),
+                    9 => turn(&mut c.loudness, &["off", "quiet", "normal", "loud"].map(String::from), dir),
+                    10 => {
+                        use crate::audio::dsp::{preset_name, PRESETS};
+                        let names: Vec<String> = PRESETS.iter().map(|(name, _)| name.to_string()).collect();
+                        // (Flat is the same as none.)
+                        let mut now = if c.equalizer { preset_name(&c.equalizer_bands) } else { "Flat" }.to_string();
+                        turn(&mut now, &names, dir);
+                        if let Some((_, bands)) = PRESETS.iter().find(|(name, _)| *name == now) {
+                            c.equalizer_bands = bands.to_vec();
+                        }
+                        c.equalizer = now != "Flat";
+                    }
+                    11 => {
+                        let mut now = c.speed.to_string();
+                        turn(&mut now, &["0.5", "0.8", "0.9", "1", "1.1", "1.25", "1.5", "2"].map(String::from), dir);
+                        c.speed = now.parse().unwrap_or(1.0);
+                    }
+                    12 => turn(&mut c.shuffle_style, &["fair", "random"].map(String::from), dir),
+                    13 => turn(&mut c.when_over, &["stop", "more"].map(String::from), dir),
+                    14 => c.carry_on = !c.carry_on,
+                    17 => c.discord = !c.discord,
+                    19 => c.updates = !c.updates,
+                    _ => {}
+                });
+            }
         }
         self.save_config();
+    }
+
+    /// Changes the settings file, and has the sound follow.
+    fn set_config(&mut self, change: impl FnOnce(&mut Config)) {
+        // Re-read the file so changes made by the GUI meanwhile are kept.
+        let mut cfg: Config = std::fs::read_to_string(crate::config::config_path())
+            .ok()
+            .and_then(|s| toml::from_str(&s).ok())
+            .unwrap_or_else(|| Config::clone(&crate::config::get()));
+        change(&mut cfg);
+        crate::config::set(cfg);
+        let tuning = Tuning::from(&*crate::config::get());
+        if tuning != self.tuning {
+            self.tuning = tuning.clone();
+            self.player.send(AudioCommand::Tune(tuning));
+        }
     }
 
     /// Puts a setting back to its default and saves it.
@@ -1953,26 +2847,40 @@ impl App {
             }
             4 => self.bot_data_dir = default.bot_data_dir,
             5 => self.look_up = default.look_up,
-            _ => return,
+            15 | 16 => {
+                self.set_config(|c| if row == 15 { c.phone = default.phone } else { c.phone_wifi = default.phone_wifi });
+                self.restart_phone_server();
+                return;
+            }
+            _ => {
+                return self.set_config(|c| match row {
+                    7 => c.output = default.output,
+                    8 => c.crossfade = default.crossfade,
+                    9 => c.loudness = default.loudness,
+                    10 => (c.equalizer, c.equalizer_bands) = (default.equalizer, default.equalizer_bands),
+                    11 => c.speed = default.speed,
+                    12 => c.shuffle_style = default.shuffle_style,
+                    13 => c.when_over = default.when_over,
+                    14 => c.carry_on = default.carry_on,
+                    17 => c.discord = default.discord,
+                    18 => c.discord_app = default.discord_app,
+                    19 => c.updates = default.updates,
+                    _ => {}
+                });
+            }
         }
         self.save_config();
     }
 
     fn save_config(&mut self) {
-        // Re-read the file so changes made by the GUI meanwhile are kept.
-        let path = crate::config::config_path();
-        let mut cfg: crate::config::Config = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_else(|| crate::config::Config::clone(&crate::config::get()));
-        cfg.theme_mode = self.theme_mode.clone();
-        cfg.theme_preset = self.theme_preset.clone();
-        cfg.spectrum_style = if self.spectrum_mirrored { "mirrored" } else { "bottom" }.into();
-        cfg.lyrics_online = self.lyrics_online;
-        cfg.bot_data_dir = self.bot_data_dir.clone();
-        let names_change = cfg.look_up != self.look_up;
-        cfg.look_up = self.look_up;
-        crate::config::set(cfg);
+        let names_change = crate::config::get().look_up != self.look_up;
+        let (theme_mode, theme_preset, bot_data_dir) = (self.theme_mode.clone(), self.theme_preset.clone(), self.bot_data_dir.clone());
+        let (mirrored, lyrics_online, look_up) = (self.spectrum_mirrored, self.lyrics_online, self.look_up);
+        self.set_config(|cfg| {
+            (cfg.theme_mode, cfg.theme_preset, cfg.bot_data_dir) = (theme_mode, theme_preset, bot_data_dir);
+            cfg.spectrum_style = if mirrored { "mirrored" } else { "bottom" }.into();
+            (cfg.lyrics_online, cfg.look_up) = (lyrics_online, look_up);
+        });
         if names_change {
             self.rename_songs();
             self.look_up_albums();
@@ -1982,26 +2890,40 @@ impl App {
     // ── Phone ────────────────────────────────────────────────────────────────
 
     /// Starts the phone player's server if it isn't running.
-    pub fn ensure_phone_server(&mut self) -> bool {
+    fn start_phone_server(&mut self) -> Result<(), String> {
         if self.phone.is_some() {
-            return true;
+            return Ok(());
         }
-        match crate::phone::Server::start(&self.rt, crate::config::get().phone_port, &self.tracks) {
-            Ok(server) => {
-                let (jobs, port) = (self.jobs.clone(), server.port);
-                self.rt.spawn(async move {
-                    let addresses = crate::phone::addresses(port).await;
-                    let _ = jobs.send(Job::PhoneAddresses(addresses));
-                });
-                self.phone_addresses = vec![format!("http://localhost:{port}")];
-                self.phone = Some(server);
-                true
-            }
-            Err(e) => {
-                self.error(e);
-                false
-            }
+        let cfg = crate::config::get();
+        let server = phone::Server::start(cfg.phone_port, cfg.phone_wifi, phone::Look::now(), self.phone_events.0.clone())?;
+        let (jobs, port) = (self.jobs.clone(), server.port);
+        self.rt.spawn(async move {
+            let mut addresses = phone::addresses(port, cfg.phone_wifi).await;
+            addresses.push(format!("http://localhost:{port}"));
+            let _ = jobs.send(Job::PhoneAddresses(addresses));
+        });
+        self.phone_addresses = vec![format!("http://localhost:{port}")];
+        self.phone = Some(server);
+        self.phone_published = None;
+        self.tell_library();
+        Ok(())
+    }
+
+    /// The settings about it have changed.
+    fn restart_phone_server(&mut self) {
+        let wanted = self.output == Output::Phone || crate::config::get().phone;
+        self.phone = None;
+        if wanted {
+            self.ensure_phone_server();
         }
+    }
+
+    pub fn ensure_phone_server(&mut self) -> bool {
+        let started = self.start_phone_server();
+        if let Err(e) = &started {
+            self.error(e.clone());
+        }
+        started.is_ok()
     }
 
     /// Shows how to connect the phone, with a fresh pairing code.
@@ -2052,23 +2974,18 @@ impl App {
 
     /// Once per frame: handle the phone page's messages, publish changes.
     pub fn sync_phone(&mut self) {
-        let mut events = Vec::new();
-        if let Some(phone) = &mut self.phone {
-            while let Some(ev) = phone.try_event() {
-                events.push(ev);
-            }
-        }
-        for ev in events {
+        while let Ok(ev) = self.phone_events.1.try_recv() {
             self.on_phone(ev);
         }
         let Some(phone) = &self.phone else { return };
 
-        let id_of = |i: Option<usize>| i.and_then(|i| self.tracks.get(i)).map(|t| t.id);
-        let now = if self.output == Output::Phone { id_of(self.current) } else { None };
-        let next = if self.output == Output::Phone { id_of(self.up_next()) } else { None };
-        let skip = if self.output == Output::Phone { id_of(self.skip_target()) } else { None };
+        let on_phone = |song: Option<&SongRef>| song.filter(|_| self.output == Output::Phone).map(|t| phone::id(&t.path));
+        let song = self.current.and_then(|i| self.tracks.get(i));
+        let now = on_phone(song);
+        let next = on_phone(self.up_next());
+        let skip = on_phone(self.queue.after(false).and_then(|i| self.queue.songs.get(i)));
         let playing = self.state == PlaybackState::Playing;
-        phone.set_position(self.position.as_secs_f64());
+        phone.set_here(song, playing, self.position, self.volume, (&self.queue.songs, self.queue.pos));
         let key = (now, next, skip, playing);
         if self.phone_published != Some(key) {
             let track = if self.output == Output::Phone { self.current_track() } else { None };
@@ -2091,20 +3008,18 @@ impl App {
         }
     }
 
-    fn on_phone(&mut self, ev: crate::phone::Event) {
-        use crate::phone::Event;
+    fn on_phone(&mut self, ev: phone::Event) {
+        use phone::{Change, Event};
         self.phone_seen = Some(Instant::now());
-        if self.output != Output::Phone {
-            return;
-        }
-        let current_id = self.current_track().map(|t| t.id);
+        let current_id = self.current_track().map(|t| phone::id(&t.path));
         match ev {
+            Event::Report { .. } | Event::Ended { .. } if self.output != Output::Phone => {}
             Event::Report { id, at, playing } => {
                 if Some(id) == current_id {
                     self.position = Duration::from_secs_f64(at.max(0.0));
                     let state = if playing { PlaybackState::Playing } else { PlaybackState::Paused };
                     if state != self.state {
-                        self.state = state;
+                        self.set_state(state);
                         self.send_mpris(MprisUpdate::Status(if playing { PlaybackStatus::Playing } else { PlaybackStatus::Paused }));
                     }
                 }
@@ -2114,8 +3029,11 @@ impl App {
                     return;
                 }
                 // The page has already started the song it was told comes next.
-                match next.and_then(|n| self.tracks.iter().position(|t| t.id == n)) {
-                    Some(i) => self.start_bookkeeping(i),
+                match self.queue.after(true).filter(|i| Some(phone::id(&self.queue.songs[*i].path)) == next) {
+                    Some(i) => {
+                        self.queue.go_to(i);
+                        self.start_bookkeeping();
+                    }
                     None => self.on_track_ended(),
                 }
             }
@@ -2124,23 +3042,96 @@ impl App {
             Event::Pause => self.pause(),
             Event::Next => self.next(),
             Event::Previous => self.previous(),
-            Event::Seek(at) => self.position = Duration::from_secs_f64(at.max(0.0)),
+            Event::Seek(at) if self.output == Output::Phone => self.position = Duration::from_secs_f64(at.max(0.0)),
+            Event::Seek(at) => self.seek_to(Duration::from_secs_f64(at.max(0.0))),
+            Event::Volume(v) => self.volume_by(v - self.volume),
+            Event::Jump(i) if i < self.queue.songs.len() => self.start(i),
+            Event::Jump(_) => {}
+            Event::Sleep(minutes) => {
+                self.sleep = match minutes {
+                    0 => None,
+                    m if m < 0 => Some(Sleep::EndOfSong),
+                    m => Some(Sleep::At(Instant::now() + Duration::from_secs(m as u64 * 60))),
+                }
+            }
+            Event::Songs { songs, at, from, play } => {
+                let places = self.add_guests(&songs);
+                self.play_from(places, at);
+                if !from.is_zero() {
+                    self.seek_to(from);
+                }
+                if !play {
+                    self.pause();
+                }
+            }
+            Event::Enqueue { songs, next } => {
+                self.add_guests(&songs);
+                if next { self.queue.play_next(songs) } else { self.queue.add(songs) }
+                self.queue_changed();
+            }
+            Event::Unwanted(song, on) => self.set_unwanted(&song, on),
+            Event::Like(path, on) => {
+                crate::persist::write(|db| if on { db.favorites.insert(path.clone()) } else { db.favorites.remove(&path) });
+                if let Some(i) = self.place_of(&path) {
+                    Arc::make_mut(&mut self.tracks[i]).track.liked = on;
+                }
+                self.refresh_items();
+            }
+            Event::Playlist(name, change) => {
+                let there = crate::persist::playlist_names();
+                match change {
+                    Change::New(songs) if !there.contains(&name) => crate::persist::write(|db| _ = db.playlists.insert(name, songs)),
+                    Change::Add(songs) if there.contains(&name) => songs.into_iter().for_each(|s| crate::persist::add_to_playlist(name.clone(), s)),
+                    Change::Remove(song) => crate::persist::write(|db| if let Some(l) = db.playlists.get_mut(&name) { l.retain(|p| *p != song) }),
+                    Change::Rename(new) if there.contains(&name) && !there.contains(&new) => crate::persist::rename_playlist(name, new),
+                    Change::Delete if there.contains(&name) => self.delete_playlist(&name),
+                    _ => {}
+                }
+                self.rebuild_nav();
+                self.refresh_items();
+            }
+            Event::Played(song, at, secs) => {
+                crate::persist::increment_play_count(song.path.clone());
+                crate::persist::add_to_recently_played(song.path.clone());
+                crate::history::add(&song, at, secs);
+                self.refresh_items();
+            }
+            Event::Added => self.rescan(Rescan::AfterDownload),
+        }
+    }
+
+    /// The phone gets to know the songs, and what is needed to search them.
+    fn tell_library(&mut self) {
+        if let Some(phone) = &self.phone {
+            phone.set_library(self.library(), &self.tracks[self.library().len()..]);
+            self.make_index();
         }
     }
 
     /// Everything `start` does except telling a player to play.
-    fn start_bookkeeping(&mut self, idx: usize) {
-        let Some(track) = self.tracks.get(idx).cloned() else { return };
-        self.current = Some(idx);
-        if let Some(p) = self.queue.iter().position(|&i| i == idx) {
-            self.queue_pos = p;
+    fn start_bookkeeping(&mut self) {
+        let Some(track) = self.queue.current().cloned() else { return };
+        self.current = self.place_of(&track.path);
+        self.listening.begin(&track, true);
+        let guest = stream::is_guest(&track.path);
+        if crate::config::get().when_over == "more" && self.queue.after(true).is_none() {
+            if guest {
+                self.look_for_more(track.clone(), false);
+            } else {
+                let library = self.library().to_vec();
+                self.queue.add_more(&library, is_unwanted);
+                self.queue.save();
+            }
         }
+        self.queue.save_place(Duration::ZERO);
         self.position = Duration::ZERO;
         self.duration = track.duration;
         self.state = PlaybackState::Playing;
-        self.shuffle_next = self.pick_shuffle_next();
-        crate::persist::increment_play_count(track.path.clone());
-        crate::persist::add_to_recently_played(track.path.clone());
+        if guest {
+            stream::heard(&track.path);
+        } else {
+            crate::persist::add_to_recently_played(track.path.clone());
+        }
         self.lyrics_offset = crate::persist::lyrics_offset(&track.path);
         self.lyric_cursor = None;
         self.lyrics_rev += 1;
@@ -2150,7 +3141,7 @@ impl App {
         self.publish_track_mpris(&track, None);
         notify(&track.title, &display_artist(&track));
         // These lists change order as songs are played.
-        if matches!(self.source, Source::Nav(Nav::Recent | Nav::MostPlayed)) {
+        if matches!(self.source, Source::Nav(Nav::Recent | Nav::MostPlayed | Nav::Queue)) {
             let keep = self.cursor;
             self.refresh_items();
             self.cursor = keep.min(self.items.len().saturating_sub(1));
@@ -2161,9 +3152,15 @@ impl App {
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 /// The songs in the music folder, named as the desktop app names them.
-fn songs_in(dir: &Path) -> Vec<Song> {
+fn songs_in(dir: &Path) -> Vec<SongRef> {
     let clean = crate::config::get().clean_titles;
-    crate::library::scanner::scan_folder(dir).into_iter().map(|t| Song::new(t, clean)).collect()
+    crate::library::scanner::scan_folder(dir).into_iter().map(|t| Arc::new(Song::new(t, clean))).collect()
+}
+
+/// Goes to the next (or previous) one of some choices.
+fn turn(now: &mut String, choices: &[String], dir: i32) {
+    let i = choices.iter().position(|c| c == now).unwrap_or(0) as i32;
+    now.clone_from(&choices[(i + dir).rem_euclid(choices.len() as i32) as usize]);
 }
 
 pub fn fmt_time(d: Duration) -> String {
@@ -2184,7 +3181,7 @@ pub fn display_artist(track: &Song) -> String {
 }
 
 fn cover_file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var("HOME").ok()?).join(".cache/lavanda/cover.jpg"))
+    Some(crate::system::cache_dir().join("cover.jpg"))
 }
 
 fn cover_file_url() -> Option<String> {
@@ -2202,20 +3199,9 @@ fn publish_cover_file(bytes: &[u8]) {
     }
 }
 
-/// Desktop notification for a new song. Waited on in a thread so the
-/// process doesn't linger as a zombie.
+/// Desktop notification for a new song.
 fn notify(title: &str, artist: &str) {
-    let child = std::process::Command::new("notify-send")
-        .args([crate::audio::mpris::APP_NAME, &format!("{title} — {artist}"), "--icon=audio-x-generic", "--expire-time=3000", "--urgency=low"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    if let Ok(mut child) = child {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
+    crate::system::notify(crate::audio::mpris::APP_NAME, &format!("{title} — {artist}"), "audio-x-generic");
 }
 
 /// How long the lyrics stay where the listener scrolled them.

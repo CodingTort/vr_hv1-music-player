@@ -1,0 +1,35 @@
+# The .deb, .rpm and Arch packages (https://nfpm.goreleaser.com). Used by package.sh.
+name: vr-hv1-music-player
+arch: ${ARCH}
+version: ${VERSION}
+section: sound
+maintainer: CodingTort <144318810+CodingTort@users.noreply.github.com>
+description: |
+  Music player with synced lyrics, furigana, romaji and YouTube
+  vr_hv1's Music Player: plays your music folder, finds synced lyrics in any
+  language, and adds songs from YouTube. With a terminal client, and playback
+  on your phone.
+homepage: https://github.com/CodingTort/vr_hv1-music-player
+license: MIT
+conflicts: [lavanda]
+contents:
+  - {src: "${FILES}/lavanda", dst: /usr/bin/lavanda, expand: true}
+  - {src: "${FILES}/vrmusic-tui", dst: /usr/bin/vrmusic-tui, expand: true}
+  - {src: "${ROOT}/scripts/vrmusic", dst: /usr/bin/vrmusic, file_info: {mode: 0755}, expand: true}
+  - {src: "${ROOT}/assets/lavanda.desktop", dst: /usr/share/applications/lavanda.desktop, file_info: {mode: 0644}, expand: true}
+  - {src: "${ROOT}/assets/tux.svg", dst: /usr/share/icons/hicolor/scalable/apps/tort-music-player.svg, file_info: {mode: 0644}, expand: true}
+  - {src: "${ROOT}/assets/tux.png", dst: /usr/share/icons/hicolor/256x256/apps/tort-music-player.png, file_info: {mode: 0644}, expand: true}
+  - {src: "${ROOT}/LICENSE", dst: /usr/share/licenses/vr-hv1-music-player/LICENSE, file_info: {mode: 0644}, expand: true}
+  - {src: "${ROOT}/assets/fonts/Inter-OFL.txt", dst: /usr/share/licenses/vr-hv1-music-player/Inter-OFL.txt, file_info: {mode: 0644}, expand: true}
+  - {src: "${ROOT}/assets/fonts/MaterialSymbols-LICENSE.txt", dst: /usr/share/licenses/vr-hv1-music-player/MaterialSymbols-LICENSE.txt, file_info: {mode: 0644}, expand: true}
+overrides:
+  deb:
+    depends: [curl, "libasound2 | libasound2t64", libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-xcb1, libxcursor1, libxi6]
+    recommends: [ffmpeg, fonts-noto-cjk, libnotify-bin]
+    suggests: [tmux]
+  rpm:
+    depends: [curl, alsa-lib, libxkbcommon, libxkbcommon-x11, libwayland-client, libX11-xcb, libXcursor, libXi]
+    recommends: [google-noto-sans-cjk-fonts, libnotify]
+    suggests: [tmux]
+  archlinux:
+    depends: [curl, alsa-lib, libxkbcommon, libxkbcommon-x11, wayland, libx11, libxcursor, libxi]

@@ -10,6 +10,8 @@
 //   5. the subtitles people wrote for the song's YouTube video: as lyrics
 //      when they are in the song's language, and otherwise for their timing.
 //
+// What the listener chose or pasted (`choose`) comes before all of these.
+//
 // Lyrics are always looked for in the language the song is sung in. How they
 // are pronounced, and a translation, are worked out from them (`extras`).
 
@@ -133,6 +135,20 @@ impl Lyrics {
 
 /// Finds lyrics for a track, trying local sources before going online.
 pub async fn load(q: Query) -> Sheet {
+    if let Some(own) = chosen(&q) {
+        return own;
+    }
+    let found = find(q.clone()).await;
+    // (Others may have been chosen while these were looked for.)
+    chosen(&q).unwrap_or(found)
+}
+
+/// What the listener chose or pasted.
+fn chosen(q: &Query) -> Option<Sheet> {
+    Some(Sheet::new(chosen_record(&q.path)?.into_lyrics(), q))
+}
+
+async fn find(q: Query) -> Sheet {
     let local = q.clone();
     // File reads and tag parsing block, so keep them off the async executor.
     let online = crate::config::get().lyrics_online;
@@ -196,7 +212,7 @@ async fn in_own_script(sheet: Sheet, q: &Query) -> Sheet {
     if !synced {
         return Sheet { lang: Some(own), lyrics: found, romanized: None };
     }
-    let spelled = if own == "ko" { Ok(romanize_korean(theirs.clone())) } else { romanize(theirs.clone()).await };
+    let spelled = if own == "ko" { Ok(romanize_korean(theirs.clone())) } else { romanize(theirs.clone(), true).await };
     let Ok(spelled) = spelled else { return Sheet { lang: Some(own), lyrics: found, romanized: None } };
     let spelled: Vec<String> = spelled.into_iter().map(|l| l.text).collect();
     let native = retime(lines, lines, &theirs, &spelled);
@@ -413,7 +429,7 @@ pub async fn extra(sheet: &Sheet, q: Query, want: Want) -> Result<Extra, String>
                 Reader::Japanese => romaji(q, lines).await?,
                 Reader::Korean => romanize_korean(lines).into_iter().map(|l| l.text).collect(),
                 Reader::Chinese => lang::pinyin(&texts).await?.iter().map(|p| lang::spell_out(p)).collect(),
-                Reader::Table(t) => lang::transliterate(t, &texts).await?,
+                Reader::Letters => lang::transliterate(lang, &texts),
                 Reader::Online => kept(&texts, "read", lang::read_online(&texts, lang)).await?,
                 Reader::NotNeeded | Reader::None => Vec::new(),
             };
@@ -435,25 +451,28 @@ pub struct Book {
     sheets: HashMap<PathBuf, Arc<Sheet>>,
     extras: HashMap<(PathBuf, Want), Result<Extra, String>>,
     loading: HashSet<(PathBuf, Option<Want>)>,
+    /// Goes up when something is forgotten: what was asked for before that
+    /// doesn't count any more.
+    turn: u32,
 }
 
 /// Work for a background task; its result goes back with `Book::finish`.
 pub enum Job {
-    Sheet(Query),
-    Extra(Arc<Sheet>, Query, Want),
+    Sheet(u32, Query),
+    Extra(u32, Arc<Sheet>, Query, Want),
 }
 
 #[derive(Debug, Clone)]
 pub enum Done {
-    Sheet(PathBuf, Arc<Sheet>),
-    Extra(PathBuf, Want, Result<Extra, String>),
+    Sheet(u32, PathBuf, Arc<Sheet>),
+    Extra(u32, PathBuf, Want, Result<Extra, String>),
 }
 
 impl Job {
     pub async fn run(self) -> Done {
         match self {
-            Job::Sheet(q) => Done::Sheet(q.path.clone(), Arc::new(load(q).await)),
-            Job::Extra(sheet, q, want) => Done::Extra(q.path.clone(), want, extra(&sheet, q, want).await),
+            Job::Sheet(turn, q) => Done::Sheet(turn, q.path.clone(), Arc::new(load(q).await)),
+            Job::Extra(turn, sheet, q, want) => Done::Extra(turn, q.path.clone(), want, extra(&sheet, q, want).await),
         }
     }
 }
@@ -471,7 +490,7 @@ impl Book {
             Some(s) if !matches!(s.lyrics, Lyrics::Error(_)) => s.clone(),
             _ => {
                 let new = self.loading.insert((q.path.clone(), None));
-                return if new { vec![Job::Sheet(q.clone())] } else { Vec::new() };
+                return if new { vec![Job::Sheet(self.turn, q.clone())] } else { Vec::new() };
             }
         };
         if sheet.lyrics.lines().is_none() {
@@ -482,17 +501,18 @@ impl Book {
             .filter(|w| offers(sheet.lang, *w))
             .filter(|w| !matches!(self.extras.get(&(q.path.clone(), *w)), Some(Ok(_))))
             .filter(|w| self.loading.insert((q.path.clone(), Some(*w))))
-            .map(|w| Job::Extra(sheet.clone(), q.clone(), w))
+            .map(|w| Job::Extra(self.turn, sheet.clone(), q.clone(), w))
             .collect()
     }
 
     pub fn finish(&mut self, done: Done) {
         match done {
-            Done::Sheet(path, sheet) => {
+            Done::Sheet(turn, ..) | Done::Extra(turn, ..) if turn != self.turn => {}
+            Done::Sheet(_, path, sheet) => {
                 self.loading.remove(&(path.clone(), None));
                 self.sheets.insert(path, sheet);
             }
-            Done::Extra(path, want, result) => {
+            Done::Extra(_, path, want, result) => {
                 self.loading.remove(&(path.clone(), Some(want)));
                 self.extras.insert((path, want), result);
             }
@@ -553,13 +573,19 @@ impl Book {
     /// After the language to translate to changed.
     pub fn forget_translations(&mut self) {
         self.extras.retain(|(_, w), _| *w != Want::Translation);
+        self.start_over();
     }
 
-    /// Looks a song's lyrics up again from scratch.
+    /// The song's lyrics are to be read again.
     pub fn forget(&mut self, path: &Path) {
         self.sheets.remove(path);
         self.extras.retain(|(p, _), _| p != path);
-        clear_cache(path);
+        self.start_over();
+    }
+
+    fn start_over(&mut self) {
+        self.turn += 1;
+        self.loading.clear();
     }
 }
 
@@ -571,9 +597,8 @@ fn blank_repeats(read: Vec<String>, texts: &[String]) -> Vec<String> {
 
 /// The saved answer for exactly these lines, or `work`'s, saved.
 async fn kept(texts: &[String], kind: &str, work: impl std::future::Future<Output = Result<Vec<String>, String>>) -> Result<Vec<String>, String> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let key = fnv1a(texts.join("\n").as_bytes());
-    let path = PathBuf::from(home).join(format!(".cache/lavanda/lyrics/text-{key:016x}.{kind}.json"));
+    let path = crate::system::cache_dir().join(format!("lyrics/text-{key:016x}.{kind}.json"));
     if let Some(saved) = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()) {
         if saved.len() == texts.len() {
             return Ok(saved);
@@ -591,8 +616,7 @@ async fn kept(texts: &[String], kind: &str, work: impl std::future::Future<Outpu
 pub fn languages_of(tracks: &[Query]) -> Vec<(&'static str, usize)> {
     let mut count: HashMap<&'static str, usize> = Default::default();
     for q in tracks {
-        let cached = std::fs::read_to_string(cache_path(&q.path)).ok().and_then(|s| serde_json::from_str::<Record>(&s).ok());
-        let lyrics = cached.map(Record::into_lyrics);
+        let lyrics = chosen_record(&q.path).or_else(|| cached_record(&q.path)).map(Record::into_lyrics);
         // Tags in kana or hangul beat an upload in Latin letters.
         if let Some(l) = q.hinted().or_else(|| language(lyrics.as_ref()?.lines()?)) {
             *count.entry(l).or_default() += 1;
@@ -610,6 +634,14 @@ enum Local {
     Cached(Record),
 }
 
+fn cached_record(audio: &Path) -> Option<Record> {
+    serde_json::from_str(&std::fs::read_to_string(cache_path(audio)).ok()?).ok()
+}
+
+fn chosen_record(audio: &Path) -> Option<Record> {
+    crate::persist::get(|db| db.chosen_lyrics.get(audio).cloned())
+}
+
 fn load_local(q: &Query) -> Option<Local> {
     if let Some(found) = std::fs::read_to_string(q.path.with_extension("lrc"))
         .ok()
@@ -620,8 +652,7 @@ fn load_local(q: &Query) -> Option<Local> {
     if let Some(found) = embedded_lyrics(&q.path).and_then(|text| from_text(&text)) {
         return Some(Local::File(found));
     }
-    let cached = std::fs::read_to_string(cache_path(&q.path)).ok()?;
-    serde_json::from_str::<Record>(&cached).ok().map(Local::Cached)
+    cached_record(&q.path).map(Local::Cached)
 }
 
 fn embedded_lyrics(path: &Path) -> Option<String> {
@@ -746,7 +777,7 @@ fn strip_word_stamps(text: &str) -> String {
 /// through exactly the same conversion as fresh ones.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct Record {
+pub struct Record {
     track_name: Option<String>,
     artist_name: Option<String>,
     duration: Option<f64>,
@@ -975,14 +1006,11 @@ fn pick(candidates: Vec<Record>, secs: f64, title: &str, own: Option<&str>) -> O
 /// GETs `{LRCLIB}/{endpoint}` with URL-encoded query parameters.
 /// `Ok(None)` means 404 (no such track).
 async fn lrclib_get(endpoint: &str, params: &[(&str, &str)]) -> Result<Option<String>, String> {
-    let mut cmd = tokio::process::Command::new("curl");
-    cmd.args(["--silent", "--show-error", "--get", "--max-time", "15"])
+    let mut cmd = crate::system::async_command("curl");
+    cmd.args(["--silent", "--show-error", "--max-time", "15"])
         .args(["--user-agent", USER_AGENT, "--write-out", "\n%{http_code}"]);
-    for (key, value) in params {
-        cmd.arg("--data-urlencode").arg(format!("{key}={value}"));
-    }
     let out = cmd
-        .arg(format!("{LRCLIB}/{endpoint}"))
+        .arg(format!("{LRCLIB}/{endpoint}?{}", crate::system::query(params)))
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output()
@@ -990,8 +1018,7 @@ async fn lrclib_get(endpoint: &str, params: &[(&str, &str)]) -> Result<Option<St
         .map_err(|e| format!("could not run curl: {e}"))?;
 
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(err.trim().trim_start_matches("curl: ").to_string());
+        return Err(crate::system::curl_error(&out.stderr));
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let (body, status) = stdout.rsplit_once('\n').unwrap_or(("", &stdout[..]));
@@ -1000,6 +1027,108 @@ async fn lrclib_get(endpoint: &str, params: &[(&str, &str)]) -> Result<Option<St
         "404" => Ok(None),
         code => Err(format!("LRCLIB answered HTTP {code}")),
     }
+}
+
+// ── Chosen by the listener ───────────────────────────────────────────────────
+
+/// Lyrics that somebody uploaded, to choose from.
+#[derive(Debug, Clone)]
+pub struct Offer {
+    pub title: String,
+    pub artist: String,
+    pub secs: f64,
+    pub synced: bool,
+    pub lang: Option<&'static str>,
+    /// How they begin.
+    pub start: Vec<String>,
+    record: Record,
+}
+
+impl Offer {
+    fn new(record: Record) -> Option<Offer> {
+        let lyrics = record.clone().into_lyrics();
+        let lines = lyrics.lines()?;
+        let mut start: Vec<String> = lines.iter().map(|l| l.text.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        // (Songs often begin with the same line twice.)
+        start.dedup();
+        start.truncate(2);
+        Some(Offer {
+            title: record.track_name.clone().unwrap_or_default(),
+            artist: record.artist_name.clone().unwrap_or_default(),
+            secs: record.duration.unwrap_or_default(),
+            synced: lyrics.is_synced(),
+            lang: language(lines),
+            start,
+            record,
+        })
+    }
+
+    /// Timed for a song of this length.
+    pub fn fits(&self, secs: f64) -> bool {
+        self.synced && (self.secs - secs).abs() <= MAX_DURATION_DIFF
+    }
+}
+
+/// The song's title and artist without all that YouTube titles have.
+fn plain_names(q: &Query) -> (String, String) {
+    search_candidates(&q.title, &q.artist).into_iter().next().map_or_else(|| (q.title.clone(), q.artist.clone()), |(artist, title)| (title, artist))
+}
+
+/// What to search for, at first.
+pub fn search_words(q: &Query) -> String {
+    let (title, artist) = plain_names(q);
+    format!("{title} {artist}").trim().to_string()
+}
+
+/// What LRCLIB has for these words. What is timed for a song of this length
+/// comes first, and the words alone last.
+pub async fn offers_for(q: Query, words: String) -> Result<Vec<Offer>, String> {
+    let ask = |name: &'static str, words: String| async move {
+        let Some(body) = lrclib_get("search", &[(name, words.trim())]).await? else { return Ok(Vec::new()) };
+        serde_json::from_str::<Vec<Record>>(&body).map_err(|e| format!("unexpected LRCLIB response: {e}"))
+    };
+    let is_first = words == search_words(&q);
+    let mut list = ask("q", words).await?;
+    // Covers are often there with the first artist's name only.
+    if is_first && list.len() < 5 {
+        list.extend(ask("track_name", plain_names(&q).0).await?);
+    }
+    Ok(sorted_offers(list, q.duration.as_secs_f64(), q.hinted()))
+}
+
+fn sorted_offers(list: Vec<Record>, secs: f64, own: Option<&str>) -> Vec<Offer> {
+    // (The same lyrics are often there for several albums.)
+    let mut seen = HashSet::new();
+    let mut offers: Vec<Offer> = list.into_iter().filter(|r| seen.insert(r.synced_lyrics.clone().or_else(|| r.plain_lyrics.clone()))).filter_map(Offer::new).collect();
+    offers.sort_by_key(|o| (!o.fits(secs), !o.synced, own.is_some() && o.lang != own));
+    offers
+}
+
+/// These are the song's lyrics from now on, whatever is found later.
+pub fn choose(audio: &Path, offer: &Offer) {
+    crate::persist::write(|db| db.chosen_lyrics.insert(audio.to_path_buf(), offer.record.clone()));
+}
+
+/// The same for a text. `false` if it doesn't look like lyrics.
+pub fn choose_text(audio: &Path, text: &str) -> bool {
+    let Some(record) = from_pasted(text) else { return false };
+    crate::persist::write(|db| db.chosen_lyrics.insert(audio.to_path_buf(), record));
+    true
+}
+
+/// Lyrics with times (LRC), or only the words.
+fn from_pasted(text: &str) -> Option<Record> {
+    match from_text(text)? {
+        Lyrics::Synced(_) => Some(Record { synced_lyrics: Some(text.into()), ..Record::default() }),
+        Lyrics::Plain(lines) if lines.len() >= 3 => Some(Record { plain_lyrics: Some(text.into()), ..Record::default() }),
+        _ => None,
+    }
+}
+
+/// Forgets what was chosen, and what was found: it is looked for again.
+pub fn look_again(audio: &Path) {
+    crate::persist::write(|db| db.chosen_lyrics.remove(audio));
+    clear_cache(audio);
 }
 
 // ── Search terms (for the fuzzy fallback) ────────────────────────────────────
@@ -1400,6 +1529,54 @@ fn is_japanese_char(c: char) -> bool {
     matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{ff66}'..='\u{ff9f}')
 }
 
+/// How texts in other scripts are spelled in Latin letters, for the search.
+/// Kanji are read both the Japanese and the Chinese way: a name alone
+/// doesn't tell which it is. Downloads nothing.
+pub async fn spell(texts: &[String]) -> Vec<Vec<String>> {
+    // (Few enough at a time for the pipes to the programs that read them.)
+    const AT_ONCE: usize = 200;
+    let mut out = vec![Vec::new(); texts.len()];
+    let those = |f: &dyn Fn(&str) -> bool| (0..texts.len()).filter(|i| f(&texts[*i])).collect::<Vec<usize>>();
+    let lines = |which: &[usize]| which.iter().map(|i| LyricLine { time: Duration::ZERO, text: texts[*i].replace('\n', " ") }).collect::<Vec<_>>();
+
+    for some in those(&|t| t.chars().any(is_japanese_char)).chunks(AT_ONCE) {
+        for (i, l) in some.iter().zip(romanize(lines(some), false).await.unwrap_or_default()) {
+            out[*i].push(l.text);
+        }
+    }
+    let korean = those(&|t| t.chars().any(lang::is_hangul));
+    for (i, l) in korean.iter().zip(romanize_korean(lines(&korean))) {
+        out[*i].push(l.text);
+    }
+    if lang::downloaded("zh").is_some() {
+        let chinese = those(&|t| t.chars().any(lang::is_han) && !t.chars().any(lang::is_kana));
+        let read = lang::pinyin(&chinese.iter().map(|i| texts[*i].clone()).collect::<Vec<_>>()).await.unwrap_or_default();
+        for (i, l) in chinese.iter().zip(read) {
+            out[*i].push(lang::spell_out(&l));
+        }
+    }
+    for i in those(&|t| t.chars().any(|c| matches!(c, '\u{370}'..='\u{58f}' | '\u{10a0}'..='\u{10ff}'))) {
+        if let Some(l) = lang::detect(&texts[i]).filter(|l| matches!(lang::reader(l), Reader::Letters)) {
+            out[i].extend(lang::transliterate(l, &texts[i..=i]));
+        }
+    }
+    out
+}
+
+/// The lines of a song's lyrics that are on disk already.
+pub fn known_lines(audio: &Path) -> Vec<String> {
+    let chosen = chosen_record(audio).map(Record::into_lyrics);
+    let own = || std::fs::read_to_string(audio.with_extension("lrc")).ok().or_else(|| embedded_lyrics(audio)).and_then(|t| from_text(&t));
+    let kept = || {
+        ["ja", "ko", ""].iter().find_map(|kind| {
+            let record: Record = serde_json::from_str(&std::fs::read_to_string(cache_file(audio, kind)).ok()?).ok()?;
+            Some(record.into_lyrics()).filter(|l| l.lines().is_some())
+        })
+    };
+    let lyrics = chosen.or_else(own).or_else(kept);
+    lyrics.as_ref().and_then(|l| l.lines()).unwrap_or_default().iter().map(|l| l.text.clone()).filter(|t| !t.trim().is_empty()).collect()
+}
+
 /// Whether text is written in Japanese script: at least 15% of its letters
 /// are kana or kanji (lyrics often mix in English words).
 fn has_japanese(text: &str) -> bool {
@@ -1488,101 +1665,27 @@ fn is_romaji_word(word: &str) -> bool {
     true
 }
 
-/// Romaji for Japanese lyrics, keeping each line's timing. Uses the `kakasi`
-/// command (Arch: `sudo pacman -S kakasi`), the same way yt-dlp and curl are
-/// used, so lavanda carries no dictionary of its own.
-async fn romanize(lines: Vec<LyricLine>) -> Result<Vec<LyricLine>, String> {
-    use tokio::io::AsyncWriteExt;
-
-    // With MeCab, kanji are turned into kana by it (it reads them in
-    // context) and the words are already spaced; kakasi then only has kana,
-    // which it romanises without guessing. Each space-separated part goes
-    // through MeCab on its own, as it drops spaces.
+/// Romaji for Japanese lyrics, keeping each line's timing: MeCab's dictionary
+/// turns kanji into kana (it reads them in context) and puts spaces between
+/// the words; kana have one spelling each.
+async fn romanize(lines: Vec<LyricLine>, fetch: bool) -> Result<Vec<LyricLine>, String> {
+    // Each space-separated part is read on its own.
     let parts: Vec<Vec<&str>> = lines.iter().map(|l| l.text.split(' ').collect()).collect();
     let flat: Vec<&str> = parts.iter().flatten().copied().collect();
-    let (texts, spaced): (Vec<String>, bool) = match mecab(&flat).await {
-        Some(words) => {
-            let mut kana = words.iter().map(|w| mecab_kana(w));
-            let texts = parts
-                .iter()
-                .map(|p| {
-                    let words = p.iter().map(|part| {
-                        let kana = kana.next().unwrap_or_default();
-                        // English stays as written: MeCab takes "ain't" apart.
-                        if part.chars().any(is_japanese_char) { kana } else { part.to_string() }
-                    });
-                    words.collect::<Vec<_>>().join(" ")
-                })
-                .collect();
-            (texts, true)
-        }
-        None => (lines.iter().map(|l| l.text.clone()).collect(), false),
-    };
-
-    // Kanji, hiragana, katakana and full-width symbols to ASCII, with
-    // spaces between words (unless MeCab spaced them already).
-    let mut args = vec!["-iutf8", "-outf8", "-Ja", "-Ha", "-Ka", "-Ea"];
-    if !spaced {
-        args.push("-s");
-    }
-    let mut child = tokio::process::Command::new("kakasi")
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                "Romaji needs kakasi — install it with: sudo pacman -S kakasi".to_string()
-            }
-            _ => format!("could not run kakasi: {e}"),
-        })?;
-
-    let input = texts.iter().map(|t| for_kakasi(t)).collect::<Vec<_>>().join("\n") + "\n";
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).await.map_err(|e| format!("kakasi: {e}"))?;
-    } // dropped here: kakasi sees end of input
-    let out = child.wait_with_output().await.map_err(|e| format!("kakasi: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("kakasi failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut romaji = text.split('\n');
-    Ok(lines
-        .into_iter()
-        .map(|l| LyricLine { time: l.time, text: spoken_particles(romaji.next().unwrap_or(""), !spaced) })
-        .collect())
+    let mut words = read_words(&flat, fetch).await?.into_iter();
+    let texts = parts.iter().map(|p| {
+        let words = p.iter().map(|part| {
+            let words = words.next().unwrap_or_default();
+            // English stays as written: MeCab takes "ain't" apart.
+            if part.chars().any(is_japanese_char) { mecab_kana(&words) } else { part.to_string() }
+        });
+        tidy_romaji(&crate::japanese::romaji(&words.collect::<Vec<_>>().join(" ")))
+    });
+    let texts: Vec<String> = texts.collect();
+    Ok(lines.into_iter().zip(texts).map(|(l, text)| LyricLine { time: l.time, text }).collect())
 }
 
 // ── Furigana ──────────────────────────────────────────────────────────────────
-
-/// Takes out what kakasi spells oddly: the dot between words (アイ・アイ), and
-/// a small っ that ends a cry (あっ) or stands before a vowel (まっいっか),
-/// which it would write "tsu".
-///
-/// Quotation marks get stand-ins it leaves alone (`spoken_particles`).
-fn for_kakasi(text: &str) -> String {
-    let mut open = false;
-    let c: Vec<char> = text
-        .chars()
-        .map(|c| match c {
-            '「' | '『' | '“' => '{',
-            '」' | '』' | '”' => '}',
-            '"' => {
-                open = !open;
-                if open { '{' } else { '}' }
-            }
-            c => c,
-        })
-        .collect();
-    let doubles = |i: usize| c.get(i).is_some_and(|c| (is_kana(*c) && !"あいうえおアイウエオ".contains(*c)) || *c == 'ー');
-    (0..c.len())
-        .filter(|&i| !matches!(c[i], 'っ' | 'ッ') || doubles(i + 1))
-        .map(|i| if c[i] == '・' { ' ' } else { c[i] })
-        .collect()
-}
 
 /// A piece of a lyric line; kanji pieces carry their reading (furigana).
 #[derive(Debug, Clone, PartialEq, Hash)]
@@ -1595,37 +1698,26 @@ fn is_kanji(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '々' | 'ヶ')
 }
 
-/// Furigana for each line, from kakasi's furigana mode. A line comes back as
-/// a single plain piece when its reading can't be lined up with the text:
-/// the Japanese itself is never changed, at worst a reading is missing.
+/// Furigana for each line. A line comes back as a single plain piece when its
+/// reading can't be lined up with the text: the Japanese itself is never
+/// changed, at worst a reading is missing.
 async fn furigana(lines: Vec<String>) -> Result<Vec<Vec<Ruby>>, String> {
-    // Neither tool keeps the lyrics' own spaces, so each space-separated part
-    // is analysed on its own, and the parts are joined back with spaces.
+    // Each space-separated part is read on its own, and the parts are joined
+    // back with spaces.
     let parts: Vec<Vec<&str>> = lines.iter().map(|l| l.split(' ').collect()).collect();
     let flat: Vec<&str> = parts.iter().flatten().copied().collect();
-
-    // MeCab understands grammar (愛して is the verb 愛する, 天の川 one word
-    // read あまのがわ); kakasi only matches dictionary entries, and gets such
-    // words wrong, so it is the fallback when MeCab isn't installed.
-    let analysed = match mecab(&flat).await {
-        Some(words) => words
-            .into_iter()
-            .zip(&flat)
-            .map(|(part, written)| {
-                let mut written = written.chars();
-                part.into_iter()
-                    .flat_map(|w| match w.reading {
-                        Some(r) if w.surface.chars().any(is_kanji) => align(&w.surface, &r.replace(' ', "")),
-                        _ => vec![Ruby { text: w.surface, reading: None }],
-                    })
-                    // As written, if it was read the usual way (`usual_kana`).
-                    .map(|r| Ruby { text: written.by_ref().take(r.text.chars().count()).collect(), ..r })
-                    .collect()
+    let analysed = read_words(&flat, true).await?.into_iter().zip(&flat).map(|(part, written)| {
+        let mut written = written.chars();
+        part.into_iter()
+            .flat_map(|w| match w.reading {
+                Some(r) if w.surface.chars().any(is_kanji) => align(&w.surface, &r.replace(' ', "")),
+                _ => vec![Ruby { text: w.surface, reading: None }],
             })
-            .collect(),
-        None => kakasi_furigana(&flat).await?,
-    };
-    let mut analysed = analysed.into_iter();
+            // As written, if it was read the usual way (`usual_kana`).
+            .map(|r| Ruby { text: written.by_ref().take(r.text.chars().count()).collect(), ..r })
+            .collect::<Vec<_>>()
+    });
+    let mut analysed = analysed.collect::<Vec<_>>().into_iter();
 
     Ok(lines
         .iter()
@@ -1646,34 +1738,6 @@ async fn furigana(lines: Vec<String>) -> Result<Vec<Vec<Ruby>>, String> {
         .collect())
 }
 
-/// kakasi's furigana for each part (no spaces inside).
-async fn kakasi_furigana(parts: &[&str]) -> Result<Vec<Vec<Ruby>>, String> {
-    use tokio::io::AsyncWriteExt;
-
-    let input = parts.join("\n") + "\n";
-    let mut child = tokio::process::Command::new("kakasi")
-        .args(["-iutf8", "-outf8", "-JH", "-f", "-s"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("could not run kakasi: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).await.map_err(|e| format!("kakasi: {e}"))?;
-    }
-    let out = child.wait_with_output().await.map_err(|e| format!("kakasi: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut annotated = text.split('\n');
-    Ok(parts
-        .iter()
-        .map(|_| {
-            let words = annotated.next().unwrap_or("");
-            words.split(' ').filter(|w| !w.is_empty()).flat_map(word_pieces).collect()
-        })
-        .collect())
-}
-
 /// One word as MeCab splits a line.
 #[derive(Debug, Clone, PartialEq)]
 struct Word {
@@ -1685,29 +1749,24 @@ struct Word {
     pos: (String, String),
 }
 
-/// MeCab's analysis of each of `parts` (which hold no line breaks), or
-/// `None` when MeCab isn't installed or fails, so callers can use kakasi.
-async fn mecab(parts: &[&str]) -> Option<Vec<Vec<Word>>> {
-    use tokio::io::AsyncWriteExt;
+/// The words of each of `parts` (which hold no spaces). `fetch`: the
+/// dictionary may be downloaded, if it isn't there yet.
+async fn read_words(parts: &[&str], fetch: bool) -> Result<Vec<Vec<Word>>, String> {
+    let dictionary = crate::japanese::dictionary(fetch).await?;
+    let parts: Vec<String> = parts.iter().map(|p| usual_kana(p)).collect();
+    let read = move || parts.iter().map(|p| mend(dictionary.split(p).into_iter().map(|(word, note, known)| Word::new(word, note, known)).collect())).collect();
+    tokio::task::spawn_blocking(read).await.map_err(|e| e.to_string())
+}
 
-    let mut child = tokio::process::Command::new("mecab")
-        .args(["-F", "%m\t%f[0]\t%f[1]\t%f[7]\n", "-U", "%m\t%f[0]\t%f[1]\t\n", "-E", "EOS\n"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let input = parts.iter().map(|p| usual_kana(p)).collect::<Vec<_>>().join("\n") + "\n";
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).await.ok()?;
+impl Word {
+    /// `note`: what the dictionary says, separated by commas.
+    fn new(surface: &str, note: &str, known: bool) -> Self {
+        let part = |i| note.split(',').nth(i).unwrap_or("");
+        // Words it can't read come back as they are (磊々 as 々).
+        let kana = |c: char| is_kana(c) || c == 'ー';
+        let reading = Some(to_hiragana(part(7))).filter(|r| known && !r.is_empty() && r.chars().all(kana));
+        Word { surface: surface.into(), reading, pos: (part(0).into(), part(1).into()) }
     }
-    let out = child.wait_with_output().await.ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let words = parse_mecab(&String::from_utf8_lossy(&out.stdout));
-    (words.len() == parts.len()).then(|| words.into_iter().map(mend).collect())
 }
 
 /// Words MeCab's dictionary lacks, takes apart, or reads as they are hardly
@@ -1800,26 +1859,6 @@ fn usual_kana(part: &str) -> String {
     if c.windows(3).any(between) && !c.iter().any(|c| ('ぁ'..='ん').contains(c)) { to_hiragana(part) } else { part.to_string() }
 }
 
-/// Splits MeCab's output (see `mecab`) into lines of words.
-fn parse_mecab(output: &str) -> Vec<Vec<Word>> {
-    let mut lines = Vec::new();
-    let mut words = Vec::new();
-    for row in output.lines() {
-        if row == "EOS" {
-            lines.push(std::mem::take(&mut words));
-            continue;
-        }
-        let mut f = row.split('\t');
-        let surface = f.next().unwrap_or("").to_string();
-        let pos = (f.next().unwrap_or("").to_string(), f.next().unwrap_or("").to_string());
-        // Words it can't read come back as they are (磊々 as 々).
-        let kana = |c: char| is_kana(c) || c == 'ー';
-        let reading = f.next().map(to_hiragana).filter(|r| !r.is_empty() && r.chars().all(kana));
-        words.push(Word { surface, reading, pos });
-    }
-    lines
-}
-
 fn to_hiragana(text: &str) -> String {
     text.chars()
         .map(|c| match c {
@@ -1829,7 +1868,7 @@ fn to_hiragana(text: &str) -> String {
         .collect()
 }
 
-/// A line for kakasi to romanise, with MeCab's readings in place of kanji
+/// A line in kana, with the dictionary's readings in place of kanji
 /// and spaces between words: verb and adjective endings stay on their word
 /// (愛して → あいして), particles stand alone (星空を → ほしぞら を).
 fn mecab_kana(words: &[Word]) -> String {
@@ -1876,19 +1915,6 @@ fn mecab_kana(words: &[Word]) -> String {
         before = Some(w);
     }
     out
-}
-
-/// One kakasi word: `夜空[よぞら]`, `光る[ひかる]`, or plain `が`.
-fn word_pieces(word: &str) -> Vec<Ruby> {
-    let Some((base, rest)) = word.split_once('[') else {
-        return vec![Ruby { text: word.to_string(), reading: None }];
-    };
-    let Some(reading) = rest.strip_suffix(']') else {
-        return vec![Ruby { text: word.to_string(), reading: None }];
-    };
-    // kakasi reads 君 as くん; in lyrics it is nearly always きみ.
-    let reading = if base == "君" { "きみ" } else { reading };
-    align(base, reading)
 }
 
 /// Splits a reading over the kanji of `base`, using its kana as anchors:
@@ -1955,11 +1981,11 @@ fn merge_plain(pieces: Vec<Ruby>) -> Vec<Ruby> {
     out
 }
 
-/// Romaji for Japanese lyrics, a line for each. People's romaji beats
-/// kakasi's (which now and then drops a conjugated kanji), so where a romaji
-/// upload on LRCLIB has the line, its words are used.
+/// Romaji for Japanese lyrics, a line for each. People's romaji beats a
+/// dictionary's, so where a romaji upload on LRCLIB has the line, its words
+/// are used.
 async fn romaji(q: Query, lines: Vec<LyricLine>) -> Result<Vec<String>, String> {
-    let ours = romanize(lines).await?;
+    let ours = romanize(lines, true).await?;
     let theirs = if crate::config::get().lyrics_online { find_romaji(&q, &ours).await } else { None };
     let lines = match theirs.as_ref().and_then(Lyrics::lines) {
         Some(theirs) => {
@@ -2025,7 +2051,7 @@ fn line_grams(text: &str) -> HashSet<String> {
     chars.windows(3).map(|w| w.iter().collect()).collect()
 }
 
-/// A synced romaji upload for this track, checked against `ours` (kakasi's
+/// A synced romaji upload for this track, checked against `ours` (the dictionary's
 /// rough romaji of the same lyrics) so that an English translation, or
 /// another song of the same length, is never taken for it. Cached on disk.
 async fn find_romaji(q: &Query, ours: &[LyricLine]) -> Option<Lyrics> {
@@ -2044,7 +2070,7 @@ async fn find_romaji(q: &Query, ours: &[LyricLine]) -> Option<Lyrics> {
                 LyricLine { time: Duration::ZERO, text: artist.clone() },
                 LyricLine { time: Duration::ZERO, text: title.clone() },
             ];
-            if let Ok(r) = romanize(names).await {
+            if let Ok(r) = romanize(names, true).await {
                 queries.push(format!("{} {}", r[0].text, r[1].text));
             }
         }
@@ -2078,7 +2104,7 @@ fn machine_made(romaji: &str) -> bool {
 }
 
 /// Every 5-letter run of the romaji, ignoring spaces and spelling variants
-/// ("tōi", "toui" and "tooi" all read "toi"), so kakasi's run-together words
+/// ("tōi", "toui" and "tooi" all read "toi"), so run-together words
 /// still match a person's spaced-out ones.
 fn romaji_grams(text: &str) -> HashSet<String> {
     let chars: Vec<char> = romaji_letters(text).chars().collect();
@@ -2122,33 +2148,9 @@ fn tidy_spacing(line: &str) -> String {
     out.replace(") ~", ")~")
 }
 
-/// kakasi writes the long-vowel mark ー as "^" ("pa^ka^"); it becomes a
-/// doubled vowel ("paakaa"). Without MeCab (kakasi alone) particles can't be
-/// told from ordinary words, so `map_particles` also rewrites the particles
-/// は and を as sung ("ha" → "wa", "wo" → "o"); with MeCab they were already
-/// turned into わ / え / お by part of speech. Also tidies the spacing.
-fn spoken_particles(line: &str, map_particles: bool) -> String {
-    let mut long = String::with_capacity(line.len());
-    for c in line.chars() {
-        match (c, long.chars().last()) {
-            ('^', Some(v @ ('a' | 'e' | 'i' | 'o' | 'u'))) => long.push(v),
-            ('^', _) => {}
-            ('{', _) => long.push('“'),
-            ('}', _) => long.push('”'),
-            (c, _) => long.push(c),
-        }
-    }
-    long.split_whitespace()
-        .map(|w| match w {
-            "ha" if map_particles => "wa",
-            "wo" if map_particles => "o",
-            w => w,
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace(" ,", ",")
-        .replace(" !", "!")
-        .replace(" ?", "?")
+/// One space between words, and none before a mark.
+fn tidy_romaji(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ").replace(" ,", ",").replace(" !", "!").replace(" ?", "?")
 }
 
 // ── Korean (Hangul → romaja) ──────────────────────────────────────────────────
@@ -2439,10 +2441,9 @@ fn cache_path(audio: &Path) -> PathBuf {
 
 /// `<hash>.json`, or `<hash>.<kind>.json` for an alternative version.
 fn cache_file(audio: &Path, kind: &str) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     let key = fnv1a(audio.as_os_str().as_encoded_bytes());
     let kind = if kind.is_empty() { String::new() } else { format!(".{kind}") };
-    PathBuf::from(home).join(format!(".cache/lavanda/lyrics/{key:016x}{kind}.json"))
+    crate::system::cache_dir().join(format!("lyrics/{key:016x}{kind}.json"))
 }
 
 fn store_cache(audio: &Path, record: &Record) {
@@ -2467,7 +2468,7 @@ fn store(path: &Path, record: &Record) {
 
 /// FNV-1a: a stable hash, so cache file names survive compiler upgrades
 /// (std's `DefaultHasher` makes no such promise).
-fn fnv1a(bytes: &[u8]) -> u64 {
+pub fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
     })
@@ -2620,7 +2621,7 @@ mod tests {
 
     #[test]
     fn matches_romaji_uploads_by_their_letters() {
-        // kakasi's run-together romaji vs a person's spaced romaji, for the
+        // Run-together romaji vs a person's spaced romaji, for the
         // same (made-up) lines.
         let ours = romaji_grams("yozora nihikaruhoshiwo miageta\nkimi nokoe gamada kikoeru");
         let theirs = romaji_grams("[00:01.00] yozora ni hikaru hoshi o miageta\n[00:04.00] kimi no koe ga mada kikoeru");
@@ -2644,14 +2645,12 @@ mod tests {
     #[test]
     fn lines_up_readings_with_kanji() {
         let r = |text: &str, reading: Option<&str>| Ruby { text: text.into(), reading: reading.map(Into::into) };
-        assert_eq!(word_pieces("夜空[よぞら]"), vec![r("夜空", Some("よぞら"))]);
-        assert_eq!(word_pieces("光る[ひかる]"), vec![r("光", Some("ひか")), r("る", None)]);
-        assert_eq!(word_pieces("取り出す[とりだす]"), vec![r("取", Some("と")), r("り", None), r("出", Some("だ")), r("す", None)]);
-        assert_eq!(word_pieces("手が[てが]"), vec![r("手", Some("て")), r("が", None)]);
-        assert_eq!(word_pieces("君[くん]"), vec![r("君", Some("きみ"))]);
-        // kakasi's partial reading can't be lined up: no furigana, text intact.
-        assert_eq!(word_pieces("揃った[た]"), vec![r("揃った", None)]);
-        assert_eq!(word_pieces("が"), vec![r("が", None)]);
+        assert_eq!(align("夜空", "よぞら"), vec![r("夜空", Some("よぞら"))]);
+        assert_eq!(align("光る", "ひかる"), vec![r("光", Some("ひか")), r("る", None)]);
+        assert_eq!(align("取り出す", "とりだす"), vec![r("取", Some("と")), r("り", None), r("出", Some("だ")), r("す", None)]);
+        assert_eq!(align("手が", "てが"), vec![r("手", Some("て")), r("が", None)]);
+        // A partial reading can't be lined up: no furigana, text intact.
+        assert_eq!(align("揃った", "た"), vec![r("揃った", None)]);
         assert_eq!(merge_plain(vec![r("a", None), r("b", None), r("空", Some("そら")), r("c", None)]),
                    vec![r("ab", None), r("空", Some("そら")), r("c", None)]);
     }
@@ -2748,24 +2747,23 @@ mod tests {
     }
 
     #[test]
-    fn particles_are_spelled_as_sung() {
-        assert_eq!(spoken_particles("watashi ha  anata wo  mitsumeru", true), "watashi wa anata o mitsumeru");
-        assert_eq!(spoken_particles("hana  wa saku", true), "hana wa saku");
-        assert_eq!(spoken_particles("watashi no pa^ka^ niha", true), "watashi no paakaa niha");
-        // With MeCab the particles are already fixed, so English "ha"/"wo"/"he"
-        // words are left alone.
-        assert_eq!(spoken_particles("he said ha wo", false), "he said ha wo");
-        assert_eq!(spoken_particles("ta^ka^", false), "taakaa");
-        assert_eq!(spoken_particles("nee , nee !", false), "nee, nee!");
-        assert_eq!(for_kakasi("「あっ」と\"いう\""), "{あ}と{いう}");
-        assert_eq!(spoken_particles("{ a } to", false), "“ a ” to");
-        assert_eq!(for_kakasi("ア・ラ あっ ずっと"), "ア ラ あ ずっと");
-        assert_eq!(for_kakasi("まっいっか"), "まいっか");
+    fn marks_follow_their_word_without_a_space() {
+        assert_eq!(tidy_romaji("hana  wa saku"), "hana wa saku");
+        assert_eq!(tidy_romaji("nee , nee !"), "nee, nee!");
+    }
+
+    /// Lines of "word, kind, sort, reading", with `EOS` after each part.
+    fn parse_mecab(rows: &str) -> Vec<Vec<Word>> {
+        let part = |rows: &str| rows.lines().map(|row| {
+            let f: Vec<&str> = row.split('\t').collect();
+            Word::new(f[0], &format!("{},{},*,*,*,*,*,{}", f[1], f[2], f[3]), !f[3].is_empty())
+        }).collect();
+        rows.split_terminator("EOS\n").map(part).collect()
     }
 
     #[test]
     fn mecab_words_become_furigana_and_spaced_kana() {
-        // What `mecab -F …` prints for two parts: "夜空を眺めて" and "天の川".
+        // What the dictionary has for two parts: "夜空を眺めて" and "天の川".
         let out = "夜空\t名詞\t一般\tヨゾラ\nを\t助詞\t格助詞\tヲ\n眺め\t動詞\t自立\tナガメ\n\
                    て\t助詞\t接続助詞\tテ\nEOS\n天の川\t名詞\t固有名詞\tアマノガワ\nEOS\n";
         let lines = parse_mecab(out);
@@ -2804,7 +2802,7 @@ mod tests {
     #[test]
     fn switching_script_keeps_the_timing() {
         let at = |s: u64, t: &str| LyricLine { time: Duration::from_secs(s), text: t.into() };
-        // The song's own (Japanese) lines, and kakasi's romaji of them.
+        // The song's own (Japanese) lines, and our romaji of them.
         let primary = vec![at(10, "夜空"), at(14, "星"), at(18, "君の声"), at(30, "夜空"), at(34, "星")];
         let ours = vec![
             at(10, "yozora ni hikaru"), at(14, "hoshi wo miageta"), at(18, "kiminokoe ga kikoeru"),
@@ -2822,7 +2820,7 @@ mod tests {
         let words: Vec<&str> = out.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(words, [
             "Yozora ni hikaru", "Hoshi o miageta", "Kimi no koe ga kikoeru",
-            "Yozora ni hikaru", "hoshi wo miageta", // no counterpart: kakasi's line
+            "Yozora ni hikaru", "hoshi wo miageta", // no counterpart: our line
         ]);
     }
 
@@ -2950,6 +2948,41 @@ mod tests {
         assert_eq!(got.duration, Some(201.5));
         // With nothing clean, the woven one is still better than nothing.
         assert!(pick(vec![with(woven, 200.0)], 200.0, "Song", None).is_some());
+    }
+
+    #[test]
+    fn lyrics_to_choose_from() {
+        let timed = |artist: &str, secs: f64, words: &str| Record { track_name: Some("Song".into()), artist_name: Some(artist.into()), duration: Some(secs), synced_lyrics: Some(format!("[00:01.00] \n[00:02.00] {words}\n[00:05.00] two\n[00:09.00] three")), ..Record::default() };
+        let words = Record { artist_name: Some("words".into()), plain_lyrics: Some("one\ntwo\nthree".into()), ..Record::default() };
+        let list = vec![words, timed("longer", 240.0, "eins"), timed("fits", 200.5, "one"), timed("again", 201.0, "one"), timed("own", 199.0, "ひとつの歌"), Record { instrumental: Some(true), ..Record::default() }];
+        let offers = sorted_offers(list, 200.0, Some("ja"));
+        assert_eq!(offers.iter().map(|o| o.artist.as_str()).collect::<Vec<_>>(), ["own", "fits", "longer", "words"]);
+        assert_eq!((offers[1].start.as_slice(), offers[1].fits(200.0), offers[2].fits(200.0), offers[3].synced), (["one".to_string(), "two".into()].as_slice(), true, false, false));
+    }
+
+    #[test]
+    fn pasted_text_with_or_without_times() {
+        let lines = |text: &str| from_pasted(text).map(|r| (r.is_synced(), r.into_lyrics().lines().unwrap().len()));
+        assert_eq!(lines("[00:02.00] pasted\n[00:05.00] two"), Some((true, 2)));
+        assert_eq!(lines("only words\n\ntwo\nthree"), Some((false, 4)));
+        assert_eq!(lines("https://example.com/watch"), None);
+        assert_eq!(lines(""), None);
+    }
+
+    #[test]
+    fn what_was_asked_for_before_other_lyrics_were_chosen_is_dropped() {
+        let q = Query { path: "song.mp3".into(), title: "Song".into(), artist: "Someone".into(), duration: Duration::from_secs(200), yt_id: None };
+        let sheet = |text: &str| Arc::new(Sheet::new(from_pasted(text).unwrap().into_lyrics(), &q));
+        let first = |b: &Book| b.sheet(&q.path).map(|s| s.lyrics.lines().unwrap()[0].text.clone());
+        let mut book = Book::default();
+        assert_eq!(book.needed(&q).len(), 1);
+        let old = Done::Sheet(book.turn, q.path.clone(), sheet("old\ntwo\nthree"));
+        book.forget(&q.path);
+        assert_eq!(book.needed(&q).len(), 1);
+        book.finish(old);
+        assert_eq!(first(&book), None);
+        book.finish(Done::Sheet(book.turn, q.path.clone(), sheet("new\ntwo\nthree")));
+        assert_eq!(first(&book).as_deref(), Some("new"));
     }
 
     #[test]

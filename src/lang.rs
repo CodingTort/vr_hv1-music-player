@@ -153,8 +153,8 @@ pub enum Reader {
     Japanese,
     Korean,
     Chinese,
-    /// ICU's tables, by name.
-    Table(&'static str),
+    /// Every letter has its spelling (`transliterate`).
+    Letters,
     /// Vowels aren't written, or depend on the word: asks Google.
     Online,
     /// Nothing that reads it well enough to show.
@@ -166,15 +166,7 @@ pub fn reader(lang: &str) -> Reader {
         "ja" => Reader::Japanese,
         "ko" => Reader::Korean,
         "zh" => Reader::Chinese,
-        "ru" => Reader::Table("Russian-Latin/BGN"),
-        "uk" => Reader::Table("Ukrainian-Latin/BGN"),
-        "be" => Reader::Table("Belarusian-Latin/BGN"),
-        "bg" => Reader::Table("Bulgarian-Latin/BGN"),
-        "sr" => Reader::Table("Serbian-Latin/BGN"),
-        "mk" => Reader::Table("Macedonian-Latin/BGN"),
-        "el" => Reader::Table("Greek-Latin/BGN"),
-        "ka" => Reader::Table("Georgian-Latin/BGN"),
-        "hy" => Reader::Table("Armenian-Latin/BGN"),
+        "ru" | "uk" | "be" | "bg" | "sr" | "mk" | "el" | "ka" | "hy" => Reader::Letters,
         "ar" | "fa" | "ur" | "he" | "yi" | "hi" | "mr" | "ne" | "bn" | "pa" | "gu" | "or" | "ta" | "te" | "kn" | "ml" | "si" | "am" => Reader::Online,
         "th" | "km" | "my" | "lo" => Reader::None,
         _ => Reader::NotNeeded,
@@ -191,63 +183,90 @@ pub fn pronunciation_name(lang: Option<&str>) -> &'static str {
     }
 }
 
-/// Runs lines through a program that answers line by line.
-async fn pipe(program: &str, args: &[&str], lines: &[String]) -> Result<Vec<String>, std::io::Error> {
-    use tokio::io::AsyncWriteExt;
-    let mut child = tokio::process::Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let input = lines.join("\n") + "\n";
-    let mut stdin = child.stdin.take().expect("piped");
-    // Written while reading: a long text would fill both pipes.
-    let write = tokio::spawn(async move {
-        let _ = stdin.write_all(input.as_bytes()).await;
-    });
-    let out = child.wait_with_output().await?;
-    let _ = write.await;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut answer: Vec<String> = text.lines().map(str::to_string).collect();
-    answer.resize(lines.len(), String::new());
-    Ok(answer)
+/// Each letter and its spelling, for alphabets that are read as written.
+const CYRILLIC: &str = "аa бb вv гg дd еe ёyo жzh зz иi йy кk лl мm нn оo пp рr сs тt уu фf хkh цts чch шsh щshch ъ ыy ь эe юyu яya";
+const SOUTH_SLAVIC: &str = "жž хh цc чč шš јj љlj њnj џdž ђđ ћć ѓǵ ѕdz ќḱ ѐe ѝi";
+const GREEK: &str = "αa άá βv γg δdh εe έé ζz ηi ήí θth ιi ίí ϊi ΐí κk λl μm νn ξx οo όó πp ρr σs ςs τt υi ύí ϋi ΰí φf χkh ψps ωo ώó";
+/// Two letters that are one sound; `*`: at the beginning of a word.
+const GREEK_PAIRS: &str = "ουou ούoú ειi είí οιi οίí υιi υίí αιe αίé μπmb ντnd γκng γγng γξnx γχnkh *μπb *ντd *γκg";
+const GEORGIAN: &str = "აa ბb გg დd ეe ვv ზz თt იi კk ლl მm ნn ოo პp ჟzh რr სs ტt უu ფp ქk ღgh ყq შsh ჩch ცts ძdz წts ჭch ხkh ჯj ჰh";
+const ARMENIAN: &str = "աa բb գg դd եe զz էe ըy թt ժzh իi լl խkh ծts կk հh ձdz ղgh ճch մm յy նn շsh ոo չch պp ջj ռrr սs վv տt րr ցts ւv փp քk օo ֆf ևev";
+
+fn spelling_of(lang: &str) -> HashMap<char, &'static str> {
+    let (base, own) = match lang {
+        "uk" => (CYRILLIC, "гh иy єye іi їyi ґg"),
+        "be" => (CYRILLIC, "гh еye іi ўw ґg"),
+        "bg" => (CYRILLIC, "щsht ъa ѐe ѝi"),
+        "sr" | "mk" => (CYRILLIC, SOUTH_SLAVIC),
+        "el" => (GREEK, ""),
+        "ka" => (GEORGIAN, ""),
+        "hy" => (ARMENIAN, ""),
+        _ => (CYRILLIC, ""),
+    };
+    [base, own].iter().flat_map(|t| t.split(' ')).filter_map(|e| e.chars().next().map(|c| (c, &e[c.len_utf8()..]))).collect()
 }
 
-/// Cyrillic, Greek, Georgian and Armenian in Latin letters.
-pub async fn transliterate(table: &str, lines: &[String]) -> Result<Vec<String>, String> {
-    let out = pipe("uconv", &["-x", table], lines).await.map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "Pronunciation needs ICU (sudo pacman -S icu)".to_string(),
-        _ => format!("uconv: {e}"),
-    })?;
-    Ok(out.iter().zip(lines).map(|(o, l)| tidy_transliteration(o, l)).collect())
+/// Cyrillic, Greek, Georgian and Armenian in Latin letters, the way they
+/// sound: Greek αυτό is "aftó", Russian ещё "yeshchyo".
+pub fn transliterate(lang: &str, lines: &[String]) -> Vec<String> {
+    let table = spelling_of(lang);
+    let pairs: HashMap<&str, &str> = if lang == "el" { GREEK_PAIRS.split(' ').filter_map(|p| p.char_indices().find(|(_, c)| c.is_ascii_alphabetic() || "áéíóú".contains(*c)).map(|(at, _)| p.split_at(at))).collect() } else { HashMap::new() };
+    lines.iter().map(|l| spell_line(lang, l, &table, &pairs)).collect()
 }
 
-/// "YA" for a capital Я reads as shouting, and the marks for soft signs mean
-/// nothing to someone singing along.
-fn tidy_transliteration(out: &str, original: &str) -> String {
-    let shouting = original.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase) && original.chars().filter(|c| c.is_alphabetic()).count() > 1;
-    let clean: String = out.replace("yë", "yo").replace(['ʹ', 'ʺ', '\u{2019}'], "").replace('ë', "yo");
-    if shouting {
-        return clean;
+fn spell_line(lang: &str, line: &str, table: &HashMap<char, &str>, pairs: &HashMap<&str, &str>) -> String {
+    let c: Vec<char> = line.chars().collect();
+    let low: Vec<char> = c.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < c.len() {
+        let Some(letter) = table.get(&low[i]) else {
+            out.push(c[i]);
+            i += 1;
+            continue;
+        };
+        let begins = i == 0 || !low[i - 1].is_alphabetic();
+        let after = |set: &str| i > 0 && set.contains(low[i - 1]);
+        let next = low.get(i + 1).copied().unwrap_or(' ');
+        let mut used = 1;
+        let mut sound = letter.to_string();
+        match (lang, low[i]) {
+            ("ru", 'е') if begins || after("аеёиоуыэюяйъь") => sound = "ye".into(),
+            ("hy", 'ո') if next == 'ւ' => (sound, used) = ("u".into(), 2),
+            ("hy", 'ո') if begins && next != 'վ' => sound = "vo".into(),
+            ("hy", 'ե' | 'և') if begins || after("աեէըիոօ") => sound.insert(0, 'y'),
+            // Before an e or i sound, γ is a y.
+            ("el", 'γ') if "εέηήιίυύ".contains(next) || (next == 'α' && low.get(i + 2).is_some_and(|c| "ιί".contains(*c))) || (next == 'ο' && low.get(i + 2).is_some_and(|c| "ιί".contains(*c))) => sound = "y".into(),
+            ("el", 'α' | 'ε' | 'η') if matches!(next, 'υ' | 'ύ') => {
+                let voiced = low.get(i + 2).is_some_and(|c| "αάεέηήιίοόυύωώβγδζλμνρ".contains(*c));
+                let vowel = if next == 'ύ' { match low[i] { 'α' => 'á', 'ε' => 'é', _ => 'í' } } else { sound.chars().next().unwrap_or('a') };
+                (sound, used) = (format!("{vowel}{}", if voiced { 'v' } else { 'f' }), 2);
+            }
+            ("el", first) => {
+                let pair: String = [first, next].iter().collect();
+                let at_start = begins.then(|| pairs.get(format!("*{pair}").as_str())).flatten();
+                if let Some(p) = at_start.or_else(|| pairs.get(pair.as_str())) {
+                    (sound, used) = (p.to_string(), 2);
+                }
+            }
+            _ => {}
+        }
+        // "YA" for a capital Я reads as shouting, unless the word shouts.
+        if c[i].is_uppercase() {
+            let shouts = [i.checked_sub(1), Some(i + used)].into_iter().flatten().filter_map(|j| c.get(j)).any(|c| c.is_uppercase());
+            let mut s = sound.chars();
+            sound = if shouts { sound.to_uppercase() } else { s.next().map(|f| f.to_uppercase().chain(s).collect()).unwrap_or_default() };
+        }
+        out.push_str(&sound);
+        i += used;
     }
-    let mut words = Vec::new();
-    for w in clean.split(' ') {
-        let mut c = w.chars();
-        words.push(match (c.next(), c.next()) {
-            (Some(a), Some(b)) if a.is_uppercase() && b.is_uppercase() => a.to_string() + &w[a.len_utf8()..].to_lowercase(),
-            _ => w.to_string(),
-        });
-    }
-    words.join(" ")
+    out
 }
 
 // ── Downloads ─────────────────────────────────────────────────────────────────
 
-fn data_dir(lang: &str) -> PathBuf {
-    let base = std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())));
-    PathBuf::from(base).join("lavanda/languages").join(lang)
+pub fn data_dir(lang: &str) -> PathBuf {
+    crate::system::data_dir().join("languages").join(lang)
 }
 
 /// The Chinese reading dictionary: phrases (音樂 is yīn yuè, 快樂 kuài lè),
@@ -273,15 +292,15 @@ pub fn remove_download(lang: &str) {
 }
 
 pub async fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let out = tokio::process::Command::new("curl")
-        .args(["--silent", "--show-error", "--fail", "--location", "--max-time", "60", url])
+    let out = crate::system::async_command("curl")
+        .args(["--silent", "--show-error", "--fail", "--location", "--connect-timeout", "15", "--max-time", "600", url])
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| format!("could not run curl: {e}"))?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("curl: ").to_string());
+        return Err(crate::system::curl_error(&out.stderr));
     }
     Ok(out.stdout)
 }
@@ -596,7 +615,7 @@ async fn ask_google(text: &str, from: &str, to: &str) -> Result<Answer, String> 
     let url = format!("https://translate.googleapis.com/translate_a/single?client=gtx&sl={from}&tl={to}&dt=t&dt=rm&dj=1");
     // The lyrics go in the request's body: as part of the link, a page of
     // Japanese would be too long.
-    let mut child = tokio::process::Command::new("curl")
+    let mut child = crate::system::async_command("curl")
         .args(["--silent", "--show-error", "--fail", "--max-time", "20", "--data-urlencode", "q@-", &url])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -609,7 +628,7 @@ async fn ask_google(text: &str, from: &str, to: &str) -> Result<Answer, String> 
     }
     let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().trim_start_matches("curl: ").to_string());
+        return Err(crate::system::curl_error(&out.stderr));
     }
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|_| "Google Translate gave an unexpected answer".to_string())?;
     let join = |key: &str| -> String { v["sentences"].as_array().into_iter().flatten().filter_map(|s| s[key].as_str()).collect() };
@@ -706,7 +725,11 @@ pub async fn missing_font(lang: &str) -> Option<Vec<u8>> {
     if let Ok(bytes) = std::fs::read(&path) {
         return Some(bytes);
     }
-    let have = tokio::process::Command::new("fc-list").args([&format!(":lang={lang}"), "family"]).stdin(Stdio::null()).output().await.ok()?;
+    // Windows and macOS come with fonts for all of these.
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let have = crate::system::async_command("fc-list").args([&format!(":lang={lang}"), "family"]).stdin(Stdio::null()).output().await.ok()?;
     if !have.stdout.is_empty() {
         return None;
     }
@@ -752,9 +775,22 @@ mod tests {
     }
 
     #[test]
-    fn transliteration_is_tidied() {
-        assert_eq!(tidy_transliteration("YA smotryu na zvëzdy, tikhaya nochʹ, moyë", "Я смотрю на звёзды, тихая ночь, моё"), "Ya smotryu na zvyozdy, tikhaya noch, moyo");
-        assert_eq!(tidy_transliteration("SHCHO", "ЩО"), "SHCHO");
+    fn letters_are_spelled_as_they_sound() {
+        // Invented lines.
+        for (lang, line, want) in [
+            ("ru", "Я смотрю на звёзды, тихая ночь, моё", "Ya smotryu na zvyozdy, tikhaya noch, moyo"),
+            ("ru", "Ещё поёт. Съел, если есть", "Yeshchyo poyot. Syel, yesli yest"),
+            ("uk", "ЩО її гріє", "SHCHO yiyi hriye"),
+            ("bg", "Щастие къща", "Shtastie kashta"),
+            ("sr", "Љубав њежна, ђак жели ћуп", "Ljubav nježna, đak želi ćup"),
+            ("el", "Αυτό είναι το παιδί μου και η αύρα", "Aftó íne to pedhí mou ke i ávra"),
+            ("el", "Μπορεί να γυρίσει, πάντα γελάει", "Borí na yirísi, pánda yelái"),
+            ("ka", "შენ ხარ", "shen khar"),
+            ("hy", "Որ երբ ուր", "Vor yerb ur"),
+            ("ru", "love песня", "love pesnya"),
+        ] {
+            assert_eq!(transliterate(lang, &[line.to_string()]), [want]);
+        }
     }
 
     fn small() -> Pinyin {

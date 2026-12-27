@@ -1,27 +1,20 @@
-use std::collections::VecDeque;
+//! The player's engine: a thread of its own that takes orders, has the next
+//! song decoded in time, and keeps a sound device open.
+
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, SampleRate, StreamConfig};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
-use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
-use symphonia::core::units::Time as SymphoniaTime;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
+use super::decode::Decoder;
+use super::dsp::{BANDS, RATE};
+use super::loudness;
+use super::mixer::{Deck, Mixer, Playing};
+use super::output::{self, Output};
 use super::spectrum::Live;
 use crate::clock::Clock;
-
-const OUTPUT_RATE: u32 = 48000;
-const OUTPUT_CHANNELS: u16 = 2;
+use crate::config::Config;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -30,542 +23,338 @@ pub enum PlaybackState {
     Paused,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum AudioCommand {
     Play(PathBuf),
+    /// Gets a song ready at some moment, paused.
+    Load(PathBuf, Duration),
     Pause,
     Resume,
     Stop,
     Seek(Duration),
     SetVolume(f32),
+    /// Fades out over this long; `AudioEvent::Silent` says when it's done.
+    FadeOut(Duration),
+    /// The song after this one, so that it follows without a gap. `joined`:
+    /// the two are one piece on their album and don't fade into each other.
+    Next { path: Option<PathBuf>, joined: bool },
+    Tune(Tuning),
+    /// A song's loudness is known now.
+    Measured,
 }
 
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
-    Playing,
-    Paused,
-    Stopped,
-    Progress {
-        position: Duration,
-        duration: Duration,
-    },
-    Error(String),
+    /// The song's end was reached and the next one (by its path) has begun.
+    Advanced(PathBuf),
+    /// The song's end was reached and nothing follows.
     TrackEnded,
+    /// This song can't be played.
+    Failed(String),
+    /// A pause or a fade to it is complete.
+    Silent,
+    /// No sound device can be opened.
+    Error(String),
+}
+
+/// What the settings do to the sound.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tuning {
+    pub crossfade: Duration,
+    pub equaliser: [f32; BANDS],
+    /// Play every song this loud (in LUFS).
+    pub loudness: Option<f32>,
+    pub speed: f32,
+    /// The sound output; empty: the system's usual one.
+    pub output: String,
+}
+
+impl From<&Config> for Tuning {
+    fn from(cfg: &Config) -> Tuning {
+        let mut equaliser = [0.0; BANDS];
+        if cfg.equalizer {
+            equaliser.iter_mut().zip(&cfg.equalizer_bands).for_each(|(b, db)| *b = db.clamp(-12.0, 12.0));
+        }
+        Tuning {
+            crossfade: Duration::from_secs_f32(cfg.crossfade.clamp(0.0, 12.0)),
+            equaliser,
+            loudness: match cfg.loudness.as_str() {
+                "quiet" => Some(-19.0),
+                "normal" => Some(-14.0),
+                "loud" => Some(-11.0),
+                _ => None,
+            },
+            speed: cfg.speed.clamp(0.5, 2.0),
+            output: cfg.output.clone(),
+        }
+    }
 }
 
 pub struct AudioPlayer {
-    pub cmd_tx: mpsc::UnboundedSender<AudioCommand>,
+    orders: UnboundedSender<(AudioCommand, u64)>,
     /// The visualiser's bars.
     pub live: Arc<Live>,
     /// The position being heard, for anything that follows the song.
     pub clock: Arc<Clock>,
-    event_rx: Option<mpsc::UnboundedReceiver<AudioEvent>>,
+    event_rx: Option<UnboundedReceiver<AudioEvent>>,
 }
 
 impl AudioPlayer {
-    pub fn spawn() -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+    pub fn spawn(tuning: Tuning) -> Self {
+        let (orders, order_rx) = unbounded_channel();
+        let (events, event_rx) = unbounded_channel();
         let clock = Arc::new(Clock::default());
-        clock.set_delay(QUEUED);
+        clock.set_speed(tuning.speed);
         let live = Arc::new(Live::new(clock.clone()));
+        let sink = Arc::new(Mutex::new(tuning.output.clone()));
 
-        let (viz, time) = (live.clone(), clock.clone());
-        std::thread::spawn(move || audio_thread(cmd_rx, event_tx, viz, time));
+        let mixer = Mixer::new(clock.clone(), events.clone());
+        mixer.set_equaliser(tuning.equaliser);
+        let engine = Engine { mixer, live: live.clone(), clock: clock.clone(), events, orders: orders.clone(), tuning, next: None, output: None, looked: None, complained: false, sink: sink.clone() };
+        std::thread::spawn(move || engine.run(order_rx));
         let time = clock.clone();
-        std::thread::spawn(move || watch_delay(&time));
-
-        AudioPlayer {
-            cmd_tx,
-            live,
-            clock,
-            event_rx: Some(event_rx),
-        }
+        std::thread::spawn(move || output::watch_delay(&time, &sink));
+        AudioPlayer { orders, live, clock, event_rx: Some(event_rx) }
     }
 
     pub fn send(&self, cmd: AudioCommand) {
         // The clock moves at once, so nothing that follows it lags behind.
         match &cmd {
             AudioCommand::Play(_) => self.clock.start(),
+            AudioCommand::Load(_, at) => {
+                self.clock.start();
+                self.clock.set_playing(false);
+                self.clock.jump(*at);
+            }
             AudioCommand::Seek(to) => self.clock.jump(*to),
             AudioCommand::Pause => self.clock.set_playing(false),
             AudioCommand::Resume => self.clock.set_playing(true),
             AudioCommand::Stop => {
+                self.clock.start();
                 self.clock.set_playing(false);
-                self.clock.jump(Duration::ZERO);
             }
-            AudioCommand::SetVolume(_) => {}
+            AudioCommand::Tune(t) => self.clock.set_speed(t.speed),
+            _ => {}
         }
-        let _ = self.cmd_tx.send(cmd);
+        let _ = self.orders.send((cmd, self.clock.epoch()));
     }
 
-    /// Entrega o receptor de eventos uma única vez, para ser consumido pela
-    /// subscription dirigida por canal.
-    pub fn take_events(&mut self) -> mpsc::UnboundedReceiver<AudioEvent> {
+    /// The events, once: for whoever handles them.
+    pub fn take_events(&mut self) -> UnboundedReceiver<AudioEvent> {
         self.event_rx.take().expect("event receiver already taken")
     }
 }
 
-// ── Thread de áudio ──────────────────────────────────────────────────────────
+/// Sound kept ready ahead of the ear.
+const AHEAD: Duration = Duration::from_secs(2);
+/// The next song is opened this long before it is needed.
+const IN_TIME: Duration = Duration::from_secs(15);
 
-fn audio_thread(
-    mut cmd_rx: mpsc::UnboundedReceiver<AudioCommand>,
-    event_tx: mpsc::UnboundedSender<AudioEvent>,
+struct Engine {
+    mixer: Arc<Mixer>,
     live: Arc<Live>,
     clock: Arc<Clock>,
-) {
-    let host = cpal::default_host();
-    let device = match host.default_output_device() {
-        Some(d) => d,
-        None => {
-            let _ = event_tx.send(AudioEvent::Error("No audio device found".into()));
-            return;
-        }
-    };
+    events: UnboundedSender<AudioEvent>,
+    orders: UnboundedSender<(AudioCommand, u64)>,
+    tuning: Tuning,
+    /// The next song, until the mixer has it.
+    next: Option<(PathBuf, bool)>,
+    output: Option<Output>,
+    /// When the device was last looked at.
+    looked: Option<Instant>,
+    /// It was said that no device can be opened.
+    complained: bool,
+    sink: Arc<Mutex<String>>,
+}
 
-    let sample_format = device
-        .default_output_config()
-        .map(|c| c.sample_format())
-        .unwrap_or(SampleFormat::F32);
-
-    let stream_config = StreamConfig {
-        channels: OUTPUT_CHANNELS,
-        sample_rate: SampleRate(OUTPUT_RATE),
-        buffer_size: cpal::BufferSize::Default,
-    };
-
-    let pcm: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(
-        OUTPUT_RATE as usize * 2,
-    )));
-
-    // Compartilhados entre fill_output e o loop de comandos
-    let paused: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
-    let shared_vol: Arc<AtomicU32> = Arc::new(AtomicU32::new(0.8f32.to_bits()));
-    let mut output = Output { pcm: pcm.clone(), paused: paused.clone(), volume: shared_vol.clone(), gain: None, live };
-
-    let err_fn = |e| eprintln!("Erro stream: {e}");
-
-    let stream = match sample_format {
-        SampleFormat::I16 => {
-            device.build_output_stream(
-                &stream_config,
-                move |data: &mut [i16], _| {
-                    let mut tmp = vec![0f32; data.len()];
-                    output.fill(&mut tmp);
-                    for (d, s) in data.iter_mut().zip(tmp.iter()) {
-                        *d = cpal::Sample::from_sample(*s);
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
-        _ => device.build_output_stream(
-            &stream_config,
-            move |data: &mut [f32], _| output.fill(data),
-            err_fn,
-            None,
-        ),
-    };
-
-    let stream = match stream {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = event_tx.send(AudioEvent::Error(format!("Build stream: {e}")));
-            return;
-        }
-    };
-
-    if let Err(e) = stream.play() {
-        let _ = event_tx.send(AudioEvent::Error(format!("Stream play: {e}")));
-        return;
+impl Engine {
+    fn run(mut self, mut orders: UnboundedReceiver<(AudioCommand, u64)>) {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        rt.block_on(async {
+            self.keep_open(true);
+            loop {
+                // While nothing plays there is nothing to look after.
+                let order = if self.clock.is_playing() {
+                    tokio::time::timeout(Duration::from_millis(500), orders.recv()).await.ok()
+                } else {
+                    Some(orders.recv().await)
+                };
+                match order {
+                    Some(Some((cmd, epoch))) => self.take(cmd, epoch),
+                    Some(None) => break,
+                    None => {}
+                }
+                self.keep_open(false);
+                self.look_ahead();
+            }
+        });
     }
 
-    let mut cancel: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
-    let mut current_path: Option<PathBuf> = None;
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    rt.block_on(async {
-        loop {
-            match cmd_rx.recv().await {
-                None => break,
-
-                Some(AudioCommand::Stop) => {
-                    cancel.store(true, Ordering::SeqCst);
-                    paused.store(false, Ordering::SeqCst);
-                    pcm.lock().unwrap().clear();
-                    current_path = None;
-                    let _ = event_tx.send(AudioEvent::Stopped);
+    fn take(&mut self, cmd: AudioCommand, epoch: u64) {
+        match cmd {
+            AudioCommand::Play(path) => {
+                self.next = None;
+                self.mixer.play(self.deck(path, Duration::ZERO), epoch, false);
+            }
+            AudioCommand::Load(path, at) => {
+                self.next = None;
+                self.mixer.load(self.deck(path, at), epoch);
+            }
+            AudioCommand::Seek(to) => self.jump(to, epoch),
+            AudioCommand::Pause => self.mixer.pause(None),
+            AudioCommand::FadeOut(over) => self.mixer.pause(Some(over)),
+            AudioCommand::Resume => self.mixer.resume(),
+            AudioCommand::Stop => {
+                self.next = None;
+                self.mixer.stop();
+            }
+            AudioCommand::SetVolume(v) => self.mixer.set_volume(v),
+            AudioCommand::Next { path, joined } => {
+                self.next = path.map(|p| (p, joined));
+                self.mixer.follow(None, Duration::ZERO);
+            }
+            AudioCommand::Tune(new) => {
+                let old = std::mem::replace(&mut self.tuning, new);
+                self.mixer.set_equaliser(self.tuning.equaliser);
+                if old.loudness != self.tuning.loudness {
+                    self.set_levels();
                 }
-
-                Some(AudioCommand::Pause) => {
-                    paused.store(true, Ordering::SeqCst);
-                    let _ = event_tx.send(AudioEvent::Paused);
-                }
-
-                Some(AudioCommand::Resume) => {
-                    paused.store(false, Ordering::SeqCst);
-                    if current_path.is_some() {
-                        let _ = event_tx.send(AudioEvent::Playing);
+                if old.output != self.tuning.output {
+                    self.sink.lock().unwrap().clone_from(&self.tuning.output);
+                    if cfg!(target_os = "linux") {
+                        self.choose_sink();
+                    } else {
+                        self.keep_open(true);
                     }
                 }
-
-                Some(AudioCommand::SetVolume(v)) => {
-                    shared_vol.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+                if old.speed != self.tuning.speed {
+                    // From here on at the other speed.
+                    let at = self.clock.position();
+                    self.clock.jump(at);
+                    self.jump(at, self.clock.epoch());
+                    self.requeue();
                 }
-
-                Some(AudioCommand::Seek(pos)) => {
-                    if let Some(path) = current_path.clone() {
-                        cancel.store(true, Ordering::SeqCst);
-                        // A paused song stays paused at its new position.
-                        pcm.lock().unwrap().clear();
-
-                        let new_cancel = Arc::new(AtomicBool::new(false));
-                        cancel = new_cancel.clone();
-
-                        let pcm2 = pcm.clone();
-                        let tx = event_tx.clone();
-                        let flag = new_cancel;
-                        let time = clock.clone();
-
-                        tokio::task::spawn_blocking(move || {
-                            match decode_file(&path, pcm2, tx.clone(), flag, &time, Some(pos)) {
-                                Ok(true) => {
-                                    let _ = tx.send(AudioEvent::TrackEnded);
-                                }
-                                Ok(false) => {}
-                                Err(e) => {
-                                    let _ = tx.send(AudioEvent::Error(e.to_string()));
-                                }
-                            }
-                        });
-                    }
-                }
-
-                Some(AudioCommand::Play(path)) => {
-                    cancel.store(true, Ordering::SeqCst);
-                    paused.store(false, Ordering::SeqCst);
-                    pcm.lock().unwrap().clear();
-
-                    let new_cancel = Arc::new(AtomicBool::new(false));
-                    cancel = new_cancel.clone();
-                    current_path = Some(path.clone());
-
-                    let _ = event_tx.send(AudioEvent::Playing);
-
-                    let pcm2 = pcm.clone();
-                    let tx = event_tx.clone();
-                    let flag = new_cancel;
-                    let time = clock.clone();
-
-                    tokio::task::spawn_blocking(move || {
-                        match decode_file(&path, pcm2, tx.clone(), flag, &time, None) {
-                            Ok(true) => {
-                                let _ = tx.send(AudioEvent::TrackEnded);
-                            }
-                            Ok(false) => {}
-                            Err(e) => {
-                                let _ = tx.send(AudioEvent::Error(e.to_string()));
-                            }
-                        }
-                    });
+                if old.crossfade != self.tuning.crossfade {
+                    self.requeue();
                 }
             }
+            AudioCommand::Measured => self.set_levels(),
         }
-    });
-}
-
-/// What the sound device pulls from. Volume is applied here, not a second
-/// earlier when the samples are decoded: the slider answers at once.
-struct Output {
-    pcm: Arc<Mutex<VecDeque<f32>>>,
-    paused: Arc<AtomicBool>,
-    volume: Arc<AtomicU32>,
-    /// Glides to `volume`, so changing it doesn't click.
-    gain: Option<f32>,
-    live: Arc<Live>,
-}
-
-impl Output {
-    fn fill(&mut self, output: &mut [f32]) {
-        if self.paused.load(Ordering::SeqCst) {
-            output.fill(0.0);
-            self.live.hand_over(Instant::now(), output.chunks(OUTPUT_CHANNELS as usize).map(|_| 0.0));
-            return;
-        }
-        let n = {
-            let mut buf = self.pcm.lock().unwrap();
-            let n = buf.len().min(output.len());
-            for (o, s) in output.iter_mut().zip(buf.drain(..n)) {
-                *o = s;
-            }
-            n
-        };
-        output[n..].fill(0.0);
-        self.live.hand_over(Instant::now(), output.chunks(OUTPUT_CHANNELS as usize).map(|c| c.iter().sum::<f32>() / c.len() as f32));
-        let target = f32::from_bits(self.volume.load(Ordering::Relaxed));
-        let mut gain = self.gain.unwrap_or(target);
-        for frame in output.chunks_mut(OUTPUT_CHANNELS as usize) {
-            gain += (target - gain) * 0.002;
-            for s in frame {
-                *s *= gain;
-            }
-        }
-        self.gain = Some(gain);
     }
-}
 
-// ── From here to the ear ─────────────────────────────────────────────────────
+    fn jump(&mut self, to: Duration, epoch: u64) {
+        if let Some(now) = self.mixer.now() {
+            self.mixer.play(self.deck(now.path.clone(), to), epoch, true);
+        }
+    }
 
-/// cpal keeps this much sound waiting in the device's buffer.
-const QUEUED: Duration = Duration::from_millis(100);
+    /// Has the next song prepared again, with the present settings.
+    fn requeue(&mut self) {
+        if let Some(next) = self.mixer.next() {
+            self.next = Some((next.path.clone(), false));
+            self.mixer.follow(None, Duration::ZERO);
+        }
+    }
 
-/// Keeps the clock's delay right, also when another output takes over.
-fn watch_delay(clock: &Clock) {
-    loop {
-        clock.set_delay(QUEUED + output_delay().unwrap_or_default());
-        std::thread::sleep(Duration::from_secs(5));
-        while !clock.is_playing() {
-            std::thread::sleep(Duration::from_millis(500));
+    /// Starts decoding a song from some moment on.
+    fn deck(&self, path: PathBuf, from: Duration) -> Arc<Deck> {
+        let deck = Deck::new(path, from, self.tuning.speed);
+        self.set_level(&deck);
+        let ahead = ((AHEAD + self.tuning.crossfade).as_secs_f32() * RATE as f32) as u64;
+        let work = deck.clone();
+        std::thread::spawn(move || decode(&work, ahead));
+        deck
+    }
+
+    /// Makes a song as loud as the settings want it.
+    fn set_level(&self, deck: &Deck) {
+        let Some(target) = self.tuning.loudness else { return deck.set_level(1.0) };
+        let (gain, measured) = loudness::gain(&deck.path, target);
+        deck.set_level(gain);
+        if !measured {
+            let orders = self.orders.clone();
+            loudness::measure(&deck.path, move || {
+                let _ = orders.send((AudioCommand::Measured, 0));
+            });
+        }
+    }
+
+    fn set_levels(&self) {
+        self.mixer.now().iter().chain(&self.mixer.next()).for_each(|d| self.set_level(d));
+    }
+
+    /// Opens the next song when its turn is near.
+    fn look_ahead(&mut self) {
+        let Some(now) = self.mixer.now().filter(|_| self.next.is_some()) else { return };
+        let left = match now.duration() {
+            _ if now.has_ended() => Duration::from_secs(now.waiting() / RATE as u64),
+            // It will be known once the file has been read to its end.
+            Duration::ZERO => return,
+            all => all.saturating_sub(self.clock.position()).div_f32(self.tuning.speed),
+        };
+        let joined = self.next.as_ref().is_some_and(|(_, joined)| *joined);
+        let overlap = if joined { Duration::ZERO } else { self.tuning.crossfade };
+        if left < IN_TIME + overlap {
+            if let Some((path, _)) = self.next.take() {
+                self.mixer.follow(Some(self.deck(path, Duration::ZERO)), overlap);
+            }
+        }
+    }
+
+    // ── The device ───────────────────────────────────────────────────────────
+
+    /// Opens the sound device if there is none, or if it has gone.
+    fn keep_open(&mut self, again: bool) {
+        if !again {
+            if self.looked.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                return;
+            }
+            self.looked = Some(Instant::now());
+            if self.output.as_ref().is_some_and(|o| !o.is_stale(&self.tuning.output)) {
+                return;
+            }
+        }
+        self.output = None;
+        match Output::open(&self.tuning.output, || Playing::new(self.mixer.clone(), self.live.clone())) {
+            Ok(o) => {
+                self.output = Some(o);
+                self.complained = false;
+                if !self.tuning.output.is_empty() {
+                    self.choose_sink();
+                }
+            }
+            Err(e) if !self.complained => {
+                self.complained = true;
+                let _ = self.events.send(AudioEvent::Error(e));
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn choose_sink(&self) {
+        if cfg!(target_os = "linux") {
+            let sink = self.tuning.output.clone();
+            std::thread::spawn(move || output::move_to(&sink));
         }
     }
 }
 
-/// What the sound output itself takes, as PipeWire knows it: some 20 ms for a
-/// cable, 200 ms for Bluetooth.
-fn output_delay() -> Option<Duration> {
-    let run = |program: &str, arg: &str| std::process::Command::new(program).arg(arg).stderr(std::process::Stdio::null()).output().ok().map(|o| o.stdout);
-    let sink = String::from_utf8(run("pactl", "get-default-sink")?).ok()?;
-    parse_delay(&run("pw-dump", sink.trim())?)
-}
-
-fn parse_delay(dump: &[u8]) -> Option<Duration> {
-    let nodes: Vec<serde_json::Value> = serde_json::from_slice(dump).ok()?;
-    let latency = nodes.iter().find_map(|n| n["info"]["params"]["Latency"].as_array()?.iter().find(|l| l["direction"] == "Input"))?;
-    let part = |name: &str| latency[name].as_f64().unwrap_or(0.0);
-    // Counted in PipeWire's cycles (normally 1024 samples), samples and time.
-    let secs = (part("minQuantum") * 1024.0 + part("minRate")) / OUTPUT_RATE as f64 + part("minNs") / 1e9;
-    // (No output is a second behind; more would be nonsense.)
-    Some(Duration::from_secs_f64(secs.clamp(0.0, 0.8)))
-}
-
-// ── Decode ───────────────────────────────────────────────────────────────────
-
-/// Retorna Ok(true) se a faixa terminou normalmente, Ok(false) se foi cancelada.
-fn decode_file(
-    path: &PathBuf,
-    pcm: Arc<Mutex<VecDeque<f32>>>,
-    event_tx: mpsc::UnboundedSender<AudioEvent>,
-    cancel: Arc<AtomicBool>,
-    clock: &Clock,
-    seek_to: Option<Duration>,
-) -> Result<bool> {
-    let file = std::fs::File::open(path)?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-
-    let fmt_opts = FormatOptions {
-        enable_gapless: true,
-        ..Default::default()
+fn decode(deck: &Arc<Deck>, ahead: u64) {
+    let mut decoder = match Decoder::open(&deck.path, deck.from, deck.speed) {
+        Ok(d) => d,
+        Err(e) => return deck.fail(e.to_string()),
     };
-
-    let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &fmt_opts, &MetadataOptions::default())
-        .map_err(|e| anyhow!("Formato não suportado: {e}"))?;
-
-    let mut format = probed.format;
-
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or_else(|| anyhow!("Nenhuma faixa de áudio"))?;
-
-    let track_id = track.id;
-    let time_base = track.codec_params.time_base;
-    let n_frames = track.codec_params.n_frames;
-    let file_rate = track.codec_params.sample_rate.unwrap_or(44100);
-
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| anyhow!("Decoder: {e}"))?;
-
-    // Total length, when the file states it. Some don't (e.g. a FLAC written
-    // to a pipe): Progress then carries a zero duration and the app falls
-    // back to the length from the tags.
-    let duration = match (time_base, n_frames) {
-        (Some(tb), Some(nf)) => {
-            Duration::from_secs_f64(nf as f64 * tb.numer as f64 / tb.denom as f64)
-        }
-        _ => Duration::ZERO,
-    };
-
-    // Reports what the device has been given, not what has been decoded: up to
-    // a second of audio waits in `pcm` (`pending` frames). The event carries
-    // the position being heard, at most every 100 ms: fine-grained enough for
-    // synced lyrics to switch lines on time, without one event per packet
-    // (~38/s for MP3).
-    let epoch = clock.epoch();
-    let mut next_emit = Duration::ZERO;
-    let mut report = |decoded: u64, pending: u64| {
-        let handed = Duration::from_secs_f64(decoded.saturating_sub(pending) as f64 / OUTPUT_RATE as f64);
-        clock.report(epoch, handed, duration);
-        if handed >= next_emit {
-            let _ = event_tx.send(AudioEvent::Progress { position: clock.position(), duration });
-            next_emit = handed + Duration::from_millis(100);
-        }
-    };
-
-    let mut sample_count = if let Some(pos) = seek_to {
-        let seek_time = SymphoniaTime {
-            seconds: pos.as_secs(),
-            frac: pos.subsec_nanos() as f64 / 1_000_000_000.0,
-        };
-        format
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Time {
-                    time: seek_time,
-                    track_id: None,
-                },
-            )
-            .ok();
-        decoder.reset();
-        (pos.as_secs_f64() * OUTPUT_RATE as f64) as u64
-    } else {
-        0u64
-    };
-
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
-
-        let packet = match format.next_packet() {
-            Ok(p) => p,
-            Err(SymphoniaError::IoError(_)) => break,
-            Err(SymphoniaError::ResetRequired) => {
-                decoder.reset();
-                continue;
-            }
-            Err(e) => return Err(anyhow!("Packet: {e}")),
-        };
-
-        if packet.track_id() != track_id {
+    deck.set_duration(decoder.duration());
+    // If only this thread still has it, nobody wants to hear it any more.
+    while Arc::strong_count(deck) > 1 {
+        if deck.waiting() >= ahead {
+            std::thread::sleep(Duration::from_millis(250));
             continue;
         }
-
-        let decoded = match decoder.decode(&packet) {
-            Ok(d) => d,
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(e) => return Err(anyhow!("Decode: {e}")),
-        };
-
-        let spec = *decoded.spec();
-        let n_channels = spec.channels.count();
-
-        let mut conv = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        conv.copy_interleaved_ref(decoded);
-        let raw = conv.samples();
-
-        let stereo: Vec<f32> = match n_channels {
-            1 => raw.iter().flat_map(|&s| [s, s]).collect(),
-            2 => raw.to_vec(),
-            n => raw
-                .chunks(n)
-                .flat_map(|ch| {
-                    let l = ch.first().copied().unwrap_or(0.0);
-                    let r = ch.get(1).copied().unwrap_or(0.0);
-                    [l, r]
-                })
-                .collect(),
-        };
-
-        let samples = if file_rate != OUTPUT_RATE {
-            resample_stereo(&stereo, file_rate, OUTPUT_RATE)
-        } else {
-            stereo
-        };
-
-        sample_count += samples.len() as u64 / 2;
-        // This packet is counted but not queued yet.
-        report(sample_count, (pcm.lock().unwrap().len() + samples.len()) as u64 / 2);
-
-        loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Ok(false);
-            }
-            let pending = pcm.lock().unwrap().len();
-            if pending < OUTPUT_RATE as usize * 2 {
-                break;
-            }
-            report(sample_count, (pending + samples.len()) as u64 / 2);
-            std::thread::sleep(Duration::from_millis(10));
+        match decoder.next() {
+            Ok(Some(piece)) => deck.add(&piece),
+            Ok(None) => return deck.end(),
+            Err(e) => return deck.fail(e.to_string()),
         }
-
-        pcm.lock().unwrap().extend(samples);
-    }
-
-    // Let the buffered tail play out before reporting the end: the next
-    // track's Play clears `pcm`, which used to cut off the last second.
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Ok(false);
-        }
-        let pending = pcm.lock().unwrap().len() as u64 / 2;
-        report(sample_count, pending);
-        if pending == 0 {
-            return Ok(true);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn resample_stereo(input: &[f32], in_rate: u32, out_rate: u32) -> Vec<f32> {
-    let ratio = in_rate as f64 / out_rate as f64;
-    let in_frames = input.len() / 2;
-    let out_frames = (in_frames as f64 / ratio).ceil() as usize;
-    let mut out = Vec::with_capacity(out_frames * 2);
-
-    for i in 0..out_frames {
-        let src = i as f64 * ratio;
-        let idx = src as usize;
-        let frac = (src - idx as f64) as f32;
-
-        let l0 = input.get(idx * 2).copied().unwrap_or(0.0);
-        let l1 = input.get(idx * 2 + 2).copied().unwrap_or(l0);
-        let r0 = input.get(idx * 2 + 1).copied().unwrap_or(0.0);
-        let r1 = input.get(idx * 2 + 3).copied().unwrap_or(r0);
-
-        out.push(l0 + (l1 - l0) * frac);
-        out.push(r0 + (r1 - r0) * frac);
-    }
-
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_delay;
-    use std::time::Duration;
-
-    #[test]
-    fn reads_how_long_an_output_takes() {
-        let node = |latency: &str| format!(r#"[{{"id": 5, "info": {{"params": {{"Latency": [{{"direction": "Output", "minNs": 9}}, {latency}]}}}}}}]"#);
-        let usb = node(r#"{"direction": "Input", "minQuantum": 1.0, "minRate": 512, "minNs": 0}"#);
-        assert_eq!(parse_delay(usb.as_bytes()), Some(Duration::from_millis(32)));
-        let bluetooth = node(r#"{"direction": "Input", "minQuantum": 0.0, "minRate": 0, "minNs": 200000000}"#);
-        assert_eq!(parse_delay(bluetooth.as_bytes()), Some(Duration::from_millis(200)));
-        // No such device, or no PipeWire.
-        assert_eq!(parse_delay(b"[]"), None);
-        assert_eq!(parse_delay(b""), None);
     }
 }

@@ -14,6 +14,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, StructureBuilder, Value};
 
+use super::{TrayCommand, MENU};
 use crate::audio::mpris::APP_NAME;
 
 /// StatusNotifierItem tooltip: (icon name, icon pixmaps (w, h, ARGB), title, text).
@@ -21,27 +22,8 @@ type ToolTip = (String, Vec<(i32, i32, Vec<u8>)>, String, String);
 /// dbusmenu layout node: (id, properties, children).
 type MenuLayout = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
 
-#[derive(Debug, Clone, Copy)]
-pub enum TrayCommand {
-    ShowWindow,
-    PlayPause,
-    Next,
-    Previous,
-    Quit,
-}
-
 const ITEM_PATH: &str = "/StatusNotifierItem";
 const MENU_PATH: &str = "/MenuBar";
-
-/// The menu, by dbusmenu item id. "-" is a separator.
-const MENU: &[(i32, &str, Option<TrayCommand>)] = &[
-    (1, "Show window", Some(TrayCommand::ShowWindow)),
-    (2, "Play / Pause", Some(TrayCommand::PlayPause)),
-    (3, "Next", Some(TrayCommand::Next)),
-    (4, "Previous", Some(TrayCommand::Previous)),
-    (5, "-", None),
-    (6, "Quit", Some(TrayCommand::Quit)),
-];
 
 pub fn launch(commands: UnboundedSender<TrayCommand>, now_playing: UnboundedReceiver<String>) {
     std::thread::spawn(move || {

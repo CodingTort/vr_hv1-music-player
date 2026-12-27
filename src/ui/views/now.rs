@@ -6,10 +6,10 @@ use iced::font::Weight;
 use iced::widget::{button, column, container, image, mouse_area, row, shader, space, stack};
 use iced::{mouse, Center, Color, ContentFit, Element, Fill, Point, Rectangle, Size};
 
-use super::{framed, handle, hint, icon_button, labelled, none, one_line, panel, placeholder, player_bar, toggle_button, text, El};
+use super::{framed, handle, hint, icon_button, keyed, labelled, none, one_line, panel, placeholder, player_bar, toggle_button, text, El};
 use crate::app::{App, Drag, Menu, Message, Page, VideoState};
 use crate::ui::widgets::placed::{Place, Placed};
-use crate::ui::widgets::{video::Video, Bars, SeekBar};
+use crate::ui::widgets::{record::Record, video::Video, Bars, SeekBar};
 use crate::ui::theme::GAP;
 use crate::ui::{icons, theme};
 
@@ -69,7 +69,7 @@ fn top(app: &App) -> El<'_> {
     };
     let switch = container(row![song, video].spacing(2)).padding(3).style(theme::fill(theme::tint(0.1), 999.0));
     let ready = app.shows_video() && matches!(app.video, VideoState::Ready(_));
-    let tools = row![quality_button(app, ready, theme::secondary), icon_button(icons::FULLSCREEN, 20.0, "Full screen (F11)", Some(Message::Fullscreen))].spacing(4).align_y(Center);
+    let tools = row![quality_button(app, ready, theme::secondary), icon_button(icons::FULLSCREEN, 20.0, &keyed(app, "Full screen", "fullscreen"), Some(Message::Fullscreen))].spacing(4).align_y(Center);
     let left = container(icon_button(icons::KEYBOARD_ARROW_DOWN, 24.0, "Back to the library (Esc)", Some(Message::ToggleNowPlaying))).width(Fill);
     row![left, switch, container(tools).width(Fill).align_x(iced::Alignment::End)].height(TOP).align_y(Center).into()
 }
@@ -105,7 +105,9 @@ fn stage(app: &App, width: f32, height: f32) -> El<'_> {
         (video(app, w, w / aspect, radius), w)
     } else {
         let size = (width - 56.0).min(room_h).min(app.cfg.cover_size.max(120.0)).max(96.0);
+        let radius = if app.cfg.cover_shape == "corners" { radius } else { size / 2.0 };
         let art: El<'_> = match &app.cover {
+            _ if app.cfg.cover_shape == "record" => Record::new(app.cover.as_ref().map(|c| c.art.clone()), app.clock.clone(), size).into(),
             Some(c) => image(c.art.clone()).width(size).height(size).content_fit(ContentFit::Cover).border_radius(radius).into(),
             None => placeholder(icons::MUSIC_NOTE, size, radius),
         };
@@ -123,7 +125,7 @@ fn stage(app: &App, width: f32, height: f32) -> El<'_> {
     let artist = mouse_area(one_line(song.artist.clone(), 15.0).color(theme::with_alpha(theme::text(), 0.78))).interaction(mouse::Interaction::Pointer).on_press(Message::Go(Page::Artist(song.artist.clone())));
     let names = row![
         column![one_line(song.title.clone(), 21.0).weight(Weight::Bold), artist].width(Fill),
-        toggle_button(icons::FAVORITE, 22.0, liked, if liked { "Unlike (L)" } else { "Like (L)" }, Message::Like(vec![path.clone()])),
+        toggle_button(icons::FAVORITE, 22.0, liked, &keyed(app, if liked { "Unlike" } else { "Like" }, "like"), Message::Like(vec![path.clone()])),
         icon_button(icons::MORE_HORIZ, 22.0, "More", Some(Message::OpenMenu(Menu::Songs(vec![path])))),
     ]
     .align_y(Center)
@@ -133,12 +135,12 @@ fn stage(app: &App, width: f32, height: f32) -> El<'_> {
     }
     let mut c = column![picture, names].spacing(16).align_x(Center);
     if bars {
-        c = c.push(container(Bars::new(app.live.clone(), app.clock.clone(), app.cfg.spectrum_style == "mirrored", 60.0)).width(w));
+        c = c.push(container(Bars::new(app.live.clone(), app.clock.clone(), &app.cfg, 60.0)).width(w));
     }
     c.into()
 }
 
-fn video(app: &App, w: f32, h: f32, radius: f32) -> El<'_> {
+pub(super) fn video(app: &App, w: f32, h: f32, radius: f32) -> El<'_> {
     let note = |body: El<'static>| -> El<'_> {
         let back: El<'_> = match &app.cover {
             Some(c) => image(c.backdrop.clone()).width(w).height(h).content_fit(ContentFit::Cover).border_radius(radius).opacity(0.5f32).into(),

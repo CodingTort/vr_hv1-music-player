@@ -1,11 +1,11 @@
 [Desktop Entry]
 Name=vr_hv1's Music Player
 GenericName=Music Player
-Comment=Native Wayland music player with synced lyrics
+Comment=Your music, YouTube, and synced lyrics in any language
 Exec=lavanda
 Icon=tort-music-player
 StartupWMClass=lavanda
 Type=Application
 Categories=AudioVideo;Audio;Music;Player;
 Terminal=false
-Keywords=music;audio;player;wayland;lyrics;lavanda;
+Keywords=music;audio;player;lyrics;youtube;lavanda;

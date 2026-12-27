@@ -1,9 +1,9 @@
 [package]
 name = "lavanda"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
 rust-version = "1.89"
-description = "vr_hv1's Music Player: a native Linux music player with synced lyrics, furigana, romaji and YouTube downloads, a terminal client, and playback on your phone (a lavanda fork)"
+description = "vr_hv1's Music Player for Linux, Windows and macOS: synced lyrics with furigana, romaji and translation, YouTube, a terminal client, and your library on your phone (a lavanda fork)"
 license = "MIT"
 repository = "https://github.com/CodingTort/vr_hv1-music-player"
 readme = "README.md"
@@ -13,28 +13,23 @@ categories = ["multimedia::audio"]
 [dependencies]
 # GUI
 iced = { version = "0.14", features = ["image", "canvas", "tokio", "advanced"] }
+# (its part that draws without a window)
+iced_runtime = "0.14"
 
 # Native file picker (background image)
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+rfd = { version = "0.15", default-features = false, features = ["tokio"] }
 
 # Áudio — decode
 symphonia = { version = "0.5", features = ["all"] }
 
 # Áudio — output
-cpal = "0.15"
+cpal = "0.18"
 
 # Which language a song is in, for the scripts many languages share
 whatlang = "0.18"
 
 # Tags / metadados
 lofty = "0.21"
-
-# MPRIS2 (D-Bus)
-mpris-server = "0.8"
-
-# System tray icon (StatusNotifierItem + dbusmenu); the same zbus the file
-# dialogs already pull in.
-zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
 # Scanner de diretório
 walkdir = "2"
@@ -61,6 +56,12 @@ rustfft = "6"
 # Persistência (favorites, playlists, play counts)
 serde_json = "1"
 
+# Unpacks what is downloaded (dictionaries, programs)
+flate2 = "1"
+
+# Search without accents, full-width letters, …
+unicode-normalization = "0.1"
+
 # Data/hora (recently played)
 chrono = { version = "0.4", features = ["serde"] }
 
@@ -69,7 +70,34 @@ chrono = { version = "0.4", features = ["serde"] }
 ratatui = "0.30"
 unicode-width = "0.2"
 httparse = "1"
+qrcode = { version = "0.15", default-features = false }
+if-addrs = "0.16"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal"] }
+
+# MPRIS2 (D-Bus)
+mpris-server = "0.8"
+
+# System tray icon (StatusNotifierItem + dbusmenu); the same zbus the file
+# dialogs already pull in.
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Media keys and the lock screen
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+souvlaki = { version = "0.9", default-features = false }
+
+# The tray icon, notifications (the same version that cpal already pulls in)
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.24", default-features = false }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+
+# Icon and name of the Windows programs
+[build-dependencies]
+winresource = "0.1"
 
 # The GUI (src/main.rs) is found automatically.
 [[bin]]
@@ -92,4 +120,7 @@ panic = "abort"
 # This is its version 0.3.2, the last that iced 0.14 can use, plus the makers'
 # one-line fix. Not needed any more once iced uses harfrust 0.4 or newer.
 [patch.crates-io]
+# Its version 0.14.1 with one change, marked in src/lib.rs: resizing the window
+# from the program works on Wayland too (the mini player).
+iced_winit = { path = "vendor/iced_winit" }
 harfrust = { git = "https://github.com/harfbuzz/harfrust", rev = "0149dc8b9376caabd803c12ff3cc08be32242597" }

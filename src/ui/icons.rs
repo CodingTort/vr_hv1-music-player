@@ -32,12 +32,20 @@ pub fn filled<'a>(glyph: char, size: f32) -> Text<'a> {
 
 // ── Text ──────────────────────────────────────────────────────────────────────
 
-/// The interface's font and the weights it comes in (none: all four).
-static UI_FONT: Mutex<(&'static str, Vec<u16>)> = Mutex::new(("Inter", Vec::new()));
+/// A font and the weights it comes in (none: all four).
+type Loaded = Mutex<(&'static str, Vec<u16>)>;
 
-/// Uses another installed font for the interface.
-pub fn set_ui_font(name: &str) {
-    let mut font = UI_FONT.lock().unwrap();
+static UI_FONT: Loaded = Mutex::new(("Inter", Vec::new()));
+static LYRICS_FONT: Loaded = Mutex::new(("Inter", Vec::new()));
+
+/// Uses other installed fonts for the interface and the lyrics.
+pub fn set_fonts(ui: &str, lyrics: &str) {
+    set_font(&UI_FONT, ui);
+    set_font(&LYRICS_FONT, if lyrics.is_empty() { ui } else { lyrics });
+}
+
+fn set_font(which: &Loaded, name: &str) {
+    let mut font = which.lock().unwrap();
     if font.0 != name {
         let weights = if name == "Inter" { Vec::new() } else { weights_of(name) };
         // iced wants names that live forever; this one changes a handful of
@@ -54,8 +62,20 @@ fn weights_of(family: &str) -> Vec<u16> {
 /// The interface's font. Text in a weight that the font lacks would be drawn
 /// in some other font, so it gets the nearest one there is.
 pub fn ui(weight: Weight) -> Font {
-    let font = UI_FONT.lock().unwrap();
+    in_weight(&UI_FONT, weight)
+}
+
+fn in_weight(which: &Loaded, weight: Weight) -> Font {
+    let font = which.lock().unwrap();
     Font { family: Family::Name(font.0), weight: nearest(weight, &font.1), ..Font::DEFAULT }
+}
+
+/// The font for lyrics in a language: the chosen one, unless the language
+/// has its own shapes.
+pub fn lyrics(lang: &str, weight: Weight) -> Font {
+    let own = in_weight(&LYRICS_FONT, weight);
+    let has_all = matches!(own.family, Family::Name(name) if name.contains("CJK"));
+    if has_all || !matches!(lang, "ja" | "ko" | "zh") { own } else { cjk(lang, weight) }
 }
 
 fn nearest(weight: Weight, have: &[u16]) -> Weight {
@@ -139,7 +159,7 @@ pub const HISTORY: char = '\u{e8b3}';
 pub const TRENDING_UP: char = '\u{e8e5}';
 pub const QUEUE_MUSIC: char = '\u{e03d}';
 pub const LYRICS: char = '\u{ec0b}';
-pub const SEARCH: char = '\u{ef7a}';
+pub const SEARCH: char = '\u{e8b6}';
 pub const SETTINGS: char = '\u{e8b8}';
 pub const PLAY_ARROW: char = '\u{e037}';
 pub const PAUSE: char = '\u{e034}';
@@ -170,7 +190,7 @@ pub const UPLOAD: char = '\u{f09b}';
 pub const PLAYLIST_ADD: char = '\u{e03b}';
 pub const PLAYLIST_PLAY: char = '\u{e05f}';
 pub const FOLDER_OPEN: char = '\u{e2c8}';
-pub const CHECK: char = '\u{e668}';
+pub const CHECK: char = '\u{e5ca}';
 pub const CHECK_CIRCLE: char = '\u{f0be}';
 pub const TUNE: char = '\u{e429}';
 pub const KEYBOARD: char = '\u{e312}';
@@ -178,6 +198,10 @@ pub const REFRESH: char = '\u{e5d5}';
 pub const VISIBILITY: char = '\u{e8f4}';
 pub const VISIBILITY_OFF: char = '\u{e8f5}';
 pub const LINK: char = '\u{e250}';
+pub const OPEN_IN_NEW: char = '\u{e89e}';
+pub const OPEN_IN_FULL: char = '\u{f1ce}';
+pub const PICTURE_IN_PICTURE_ALT: char = '\u{e911}';
+pub const KEEP: char = '\u{f026}';
 pub const SMART_TOY: char = '\u{f06c}';
 pub const GRAPHIC_EQ: char = '\u{e1b8}';
 pub const IMAGE: char = '\u{e3f4}';
@@ -186,6 +210,12 @@ pub const REMOVE: char = '\u{e15b}';
 pub const MENU: char = '\u{e5d2}';
 pub const ARROW_UPWARD: char = '\u{e5d8}';
 pub const ARROW_DOWNWARD: char = '\u{e5db}';
+pub const SPEAKER: char = '\u{e32d}';
+pub const INSIGHTS: char = '\u{f092}';
+pub const BLOCK: char = '\u{f08c}';
+pub const SAVE: char = '\u{e161}';
+pub const CONTENT_COPY: char = '\u{e14d}';
+pub const SCHEDULE: char = '\u{efd6}';
 
 #[cfg(test)]
 mod tests {

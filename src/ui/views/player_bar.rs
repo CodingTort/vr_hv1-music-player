@@ -4,7 +4,7 @@ use iced::font::Weight;
 use iced::widget::{button, column, container, mouse_area, row, slider, space, stack};
 use iced::{mouse, Alignment, Center, Color, Fill, Length};
 
-use super::{cover, hint, icon_button, none, one_line, placeholder, quiet, toggle_button, El};
+use super::{cover, hint, icon_button, keyed, none, one_line, placeholder, quiet, toggle_button, El};
 use crate::app::{App, Menu, Message, Page, Panel, Repeat};
 use crate::ui::{icons, theme};
 use crate::ui::widgets::{Bars, SeekBar};
@@ -33,10 +33,9 @@ pub fn view(app: &App) -> El<'_> {
 
     // The visualiser moves softly behind the controls. (Now Playing has its own.)
     let bars: El<'_> = if app.cfg.visualizer_in_bar && now_playing < 1.0 && app.current.is_some() {
-        let mirrored = app.cfg.spectrum_style == "mirrored";
-        let bars = Bars::new(app.live.clone(), app.clock.clone(), mirrored, height - 12.0).opacity(0.25 * (1.0 - now_playing));
+        let bars = Bars::new(app.live.clone(), app.clock.clone(), &app.cfg, height - 12.0).opacity(0.25 * (1.0 - now_playing));
         // Up from the bottom edge, or around the middle.
-        let top = if mirrored { 6 } else { 12 };
+        let top = if app.cfg.spectrum_style == "mirrored" { 6 } else { 12 };
         container(bars).padding(iced::Padding::from([0.0, theme::corner_radius()]).top(top)).into()
     } else {
         none()
@@ -61,14 +60,15 @@ fn song(app: &App) -> El<'_> {
     .width(Length::Shrink);
     let picture = hint(
         button(cover(app, song.path(), 56.0, theme::small_radius())).padding(0).style(theme::ghost).on_press(Message::ToggleNowPlaying),
-        if app.now_open { "Back to the library (T)" } else { "Now playing (T)" },
+        keyed(app, if app.now_open { "Back to the library" } else { "Now playing" }, "now_playing"),
     );
     let liked = app.is_liked(&path);
+    let like = if liked { "Unlike" } else if crate::stream::is_guest(&path) && app.own(&path).is_none() { "Add to your music and like" } else { "Like" };
     mouse_area(
         row![
             picture,
             container(names).max_width((app.window.width * 0.3 - 130.0).max(60.0)),
-            toggle_button(icons::FAVORITE, 18.0, liked, if liked { "Unlike (L)" } else { "Like (L)" }, Message::Like(vec![path.clone()])),
+            toggle_button(icons::FAVORITE, 18.0, liked, &keyed(app, like, "like"), Message::Like(vec![path.clone()])),
         ]
         .spacing(12)
         .align_y(Center),
@@ -86,25 +86,30 @@ pub fn controls(app: &App, on_video: bool) -> El<'_> {
         (false, false) => theme::subtext(),
     };
     let strong = if on_video { Color::WHITE } else { theme::text() };
-    let play = button(icons::filled(if playing { icons::PAUSE } else { icons::PLAY_ARROW }, 24.0)).padding(8).on_press(Message::PlayPause);
+    let glyph = if app.waiting { icons::SCHEDULE } else if playing { icons::PAUSE } else { icons::PLAY_ARROW };
+    let play = button(icons::filled(glyph, 24.0)).padding(8).on_press(Message::PlayPause);
     let play = if on_video {
         play.style(|_, _| button::Style { background: Some(Color::WHITE.into()), text_color: Color::BLACK, border: iced::border::rounded(999), ..Default::default() })
     } else {
         play.style(theme::play)
     };
-    let skip = |glyph, says, message| hint(button(icons::filled(glyph, 24.0).color(strong)).padding(7).style(theme::ghost).on_press_maybe((!app.queue.is_empty()).then_some(message)), says);
-    let toggle = |glyph, on: bool, says, message| hint(button(icons::filled(glyph, 18.0).color(color(on))).padding(7).style(theme::ghost).on_press(message), says);
-    let (repeat, says) = match app.repeat {
-        Repeat::Off => (icons::REPEAT, "Repeat: off (R)"),
-        Repeat::All => (icons::REPEAT, "Repeat: all songs (R)"),
-        Repeat::One => (icons::REPEAT_ONE, "Repeat: this song (R)"),
+    let skip = |glyph, says: String, message| hint(button(icons::filled(glyph, 24.0).color(strong)).padding(7).style(theme::ghost).on_press_maybe((!app.queue.is_empty()).then_some(message)), says);
+    let toggle = |glyph, on: bool, says: String, message| hint(button(icons::filled(glyph, 18.0).color(color(on))).padding(7).style(theme::ghost).on_press(message), says);
+    let (repeat, says) = match app.queue.repeat {
+        Repeat::Off => (icons::REPEAT, "Repeat: off"),
+        Repeat::All => (icons::REPEAT, "Repeat: all songs"),
+        Repeat::One => (icons::REPEAT_ONE, "Repeat: this song"),
+    };
+    let next = match app.queue.after(false).filter(|_| app.queue.songs.len() > 1) {
+        Some(i) => format!("Next: {}", app.queue.songs[i].title),
+        None => "Next".into(),
     };
     row![
-        toggle(icons::SHUFFLE, app.shuffle, if app.shuffle { "Shuffle: on (S)" } else { "Shuffle: off (S)" }, Message::Shuffle),
-        skip(icons::SKIP_PREVIOUS, "Previous (P)", Message::Previous),
-        hint(play, if playing { "Pause (Space)" } else { "Play (Space)" }),
-        skip(icons::SKIP_NEXT, "Next (N)", Message::Next),
-        toggle(repeat, app.repeat != Repeat::Off, says, Message::CycleRepeat),
+        toggle(icons::SHUFFLE, app.queue.shuffle, keyed(app, if app.queue.shuffle { "Shuffle: on" } else { "Shuffle: off" }, "shuffle"), Message::Shuffle),
+        skip(icons::SKIP_PREVIOUS, keyed(app, "Previous", "previous"), Message::Previous),
+        hint(play, keyed(app, if app.waiting { "On its way from YouTube. Stop" } else if playing { "Pause" } else { "Play" }, "play")),
+        skip(icons::SKIP_NEXT, keyed(app, &next, "next"), Message::Next),
+        toggle(repeat, app.queue.repeat != Repeat::Off, keyed(app, says, "repeat"), Message::CycleRepeat),
     ]
     .spacing(8)
     .align_y(Center)
@@ -112,9 +117,9 @@ pub fn controls(app: &App, on_video: bool) -> El<'_> {
 }
 
 fn extras(app: &App, wide: bool) -> El<'_> {
-    let panel = |glyph, says, p| match app.current {
-        Some(_) => toggle_button(glyph, 20.0, app.panel == Some(p), says, Message::ShowPanel(p)),
-        None => icon_button(glyph, 20.0, says, None),
+    let panel = |glyph, says: String, p| match app.current {
+        Some(_) => toggle_button(glyph, 20.0, app.panel == Some(p), &says, Message::ShowPanel(p)),
+        None => icon_button(glyph, 20.0, &says, None),
     };
     let loudness = if app.volume == 0.0 {
         icons::VOLUME_OFF
@@ -123,20 +128,25 @@ fn extras(app: &App, wide: bool) -> El<'_> {
     } else {
         icons::VOLUME_UP
     };
-    let volume = icon_button(loudness, 20.0, &format!("Volume {:.0}% (M mutes)", app.volume * 100.0), Some(Message::Mute));
+    let volume = icon_button(loudness, 20.0, &keyed(app, &format!("Volume {:.0}%. Mute", app.volume * 100.0), "mute"), Some(Message::Mute));
     let level: El<'_> = if wide {
         slider(0.0..=1.0, app.volume, Message::Volume).step(0.01f32).on_release(Message::SaveState).width(96).style(theme::slider).into()
     } else {
         none()
     };
-    let video = match app.video_reason() {
-        None => toggle_button(icons::SMART_DISPLAY, 20.0, app.video_on && app.now_open, "Watch the video (V)", Message::ShowVideo(!(app.video_on && app.now_open))),
-        Some(why) => icon_button(icons::SMART_DISPLAY, 20.0, why, None),
-    };
+    let buttons = app.cfg.bar_buttons.iter().map(|id| match id.as_str() {
+        "video" => match app.video_reason() {
+            None => toggle_button(icons::SMART_DISPLAY, 20.0, app.video_on && app.now_open, &keyed(app, "Watch the video", "video"), Message::ShowVideo(!(app.video_on && app.now_open))),
+            Some(why) => icon_button(icons::SMART_DISPLAY, 20.0, why, None),
+        },
+        "lyrics" => panel(icons::LYRICS, keyed(app, "Lyrics", "lyrics"), Panel::Lyrics),
+        "queue" => panel(icons::QUEUE_MUSIC, keyed(app, "Up next", "queue"), Panel::Queue),
+        "mini" => icon_button(icons::PICTURE_IN_PICTURE_ALT, 20.0, &keyed(app, "Mini player", "mini"), app.current.is_some().then_some(Message::Mini)),
+        "sound" => toggle_button(icons::SPEAKER, 20.0, app.sleep.is_some() || !app.cfg.output.is_empty(), &keyed(app, "Output, equaliser and sleep timer", "sound"), Message::OpenMenu(Menu::Sound)),
+        _ => none(),
+    });
     row![
-        video,
-        panel(icons::LYRICS, "Lyrics (K)", Panel::Lyrics),
-        panel(icons::QUEUE_MUSIC, "Up next (U)", Panel::Queue),
+        row(buttons).spacing(2),
         mouse_area(row![volume, level].spacing(4).align_y(Center)).on_scroll(|d| {
             let up = match d {
                 mouse::ScrollDelta::Lines { y, .. } | mouse::ScrollDelta::Pixels { y, .. } => y > 0.0,
@@ -144,7 +154,7 @@ fn extras(app: &App, wide: bool) -> El<'_> {
             Message::VolumeBy(if up { 0.05 } else { -0.05 })
         }),
         space().width(2),
-        icon_button(if app.now_open { icons::KEYBOARD_ARROW_DOWN } else { icons::KEYBOARD_ARROW_UP }, 22.0, "Now playing (T)", app.current.is_some().then_some(Message::ToggleNowPlaying)),
+        icon_button(if app.now_open { icons::KEYBOARD_ARROW_DOWN } else { icons::KEYBOARD_ARROW_UP }, 22.0, &keyed(app, "Now playing", "now_playing"), app.current.is_some().then_some(Message::ToggleNowPlaying)),
     ]
     .spacing(2)
     .align_y(Center)

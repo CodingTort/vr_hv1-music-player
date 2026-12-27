@@ -4,11 +4,11 @@
 //! listener typed in, or deleted, counts more than anything found there.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -170,10 +170,10 @@ fn known<R>(f: impl FnOnce(&mut HashMap<String, Answer>) -> R) -> R {
 }
 
 fn answers_path() -> PathBuf {
-    crate::config::expand_tilde("~/.cache/lavanda/albums.json")
+    crate::system::cache_dir().join("albums.json")
 }
 
-fn today() -> u64 {
+pub fn today() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86400)
 }
 
@@ -195,7 +195,7 @@ pub async fn look_up(songs: Vec<Question>) -> Result<(), String> {
     // Japan's catalogue says 狂言, the American one Kyougen.
     let ids: Vec<String> = answers.iter().filter_map(|(_, _, id)| id.map(|id| id.to_string())).collect();
     if !ids.is_empty() {
-        let english = get("lookup", &[("id", &ids.join(",")), ("country", "US"), ("lang", "en_us")]).await?;
+        let english = get("lookup", &[("id", &ids.join(",")), ("country", "US"), ("lang", "en_us")], false).await?;
         for (_, answer, id) in &mut answers {
             if let Some(e) = english.iter().find(|e| Some(e.track_id) == *id) {
                 answer.genre.clone_from(&e.primary_genre_name);
@@ -220,7 +220,7 @@ pub async fn look_up(songs: Vec<Question>) -> Result<(), String> {
 async fn ask(q: &Question) -> Result<(Answer, Option<u64>), String> {
     let mut by_artist = Vec::new();
     for country in q.countries() {
-        let found = search(&format!("{} {}", q.artist, q.title), "", country).await?;
+        let found = search(&format!("{} {}", q.artist, q.title), "", country, false).await?;
         if let Some(e) = q.pick(&found) {
             return Ok((q.answer(e), (*country != "US").then_some(e.track_id)));
         }
@@ -230,27 +230,67 @@ async fn ask(q: &Question) -> Result<(Answer, Option<u64>), String> {
     // what the artist usually makes.
     let mut genre = usual_genre(&q.artist, &by_artist);
     if genre.is_none() {
-        genre = usual_genre(&q.artist, &search(&q.artist, "artistTerm", q.countries()[0]).await?);
+        genre = usual_genre(&q.artist, &search(&q.artist, "artistTerm", q.countries()[0], false).await?);
     }
     Ok((q.without_album(genre.unwrap_or_default()), None))
 }
 
-async fn search(term: &str, attribute: &str, country: &str) -> Result<Vec<Entry>, String> {
-    get("search", &[("term", term), ("entity", "song"), ("attribute", attribute), ("limit", "50"), ("country", country), ("lang", "en_us")]).await
+async fn search(term: &str, attribute: &str, country: &str, soon: bool) -> Result<Vec<Entry>, String> {
+    get("search", &[("term", term), ("entity", "song"), ("attribute", attribute), ("limit", "50"), ("country", country), ("lang", "en_us")], soon).await
 }
 
-async fn get(what: &str, params: &[(&str, &str)]) -> Result<Vec<Entry>, String> {
-    // Apple allows some 20 questions a minute.
-    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _turn = TURN.lock().await;
-    tokio::time::sleep(Duration::from_millis(3100)).await;
-
-    let mut curl = tokio::process::Command::new("curl");
-    curl.args(["--silent", "--show-error", "--fail", "--get", "--max-time", "20"]);
-    for (key, value) in params.iter().filter(|(_, v)| !v.is_empty()) {
-        curl.arg("--data-urlencode").arg(format!("{key}={value}"));
+/// The number of an artist, and whose catalogue they are in under it: that of
+/// the first of these songs that is found.
+pub async fn artist(name: &str, songs: &[crate::queue::SongRef], soon: bool) -> Result<Option<(u64, &'static str)>, String> {
+    let mut country = "US";
+    let mut among = None;
+    for q in songs.iter().take(3).filter_map(|s| Question::about(&s.track, &s.title, &s.artist, "")) {
+        for from in q.countries() {
+            let found = search(&format!("{} {}", q.artist, q.title), "", from, soon).await?;
+            if let Some(e) = q.pick(&found) {
+                if fit(name, &e.artist_name) == 2 {
+                    return Ok(Some((e.artist_id, *from)));
+                }
+                // "YOASOBI, Ayase" is YOASOBI there. (But others also have
+                // songs together with HOYO-MiX.)
+                among = among.or(Some((e.artist_id, *from)));
+                break;
+            }
+        }
+        country = q.countries()[0];
     }
-    let out = curl.arg(format!("https://itunes.apple.com/{what}")).stdin(Stdio::null()).kill_on_drop(true).output().await.map_err(|e| format!("could not run curl: {e}"))?;
+    let found = search(name, "artistTerm", country, soon).await?;
+    let mut count: HashMap<u64, usize> = HashMap::new();
+    found.iter().filter(|e| fit(name, &e.artist_name) == 2).for_each(|e| *count.entry(e.artist_id).or_default() += 1);
+    Ok(count.into_iter().max_by_key(|(id, n)| (*n, Reverse(*id))).map(|(id, _)| (id, country)).or(among))
+}
+
+/// Waits until another question may be asked: Apple allows some 20 a minute.
+/// What the listener waits for (`soon`) goes before the rest.
+async fn turn(soon: bool) {
+    const MINUTE: Duration = Duration::from_secs(60);
+    static ASKED: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
+    let most = if soon { 19 } else { 14 };
+    loop {
+        let wait = {
+            let mut asked = ASKED.lock().unwrap();
+            asked.retain(|t| t.elapsed() < MINUTE);
+            if asked.len() < most {
+                asked.push_back(Instant::now());
+                return;
+            }
+            MINUTE.saturating_sub(asked[asked.len() - most].elapsed())
+        };
+        tokio::time::sleep(wait + Duration::from_millis(50)).await;
+    }
+}
+
+pub async fn get(what: &str, params: &[(&str, &str)], soon: bool) -> Result<Vec<Entry>, String> {
+    turn(soon).await;
+    let mut curl = crate::system::async_command("curl");
+    curl.args(["--silent", "--show-error", "--fail", "--max-time", "20"]);
+    let given: Vec<(&str, &str)> = params.iter().filter(|(_, v)| !v.is_empty()).copied().collect();
+    let out = curl.arg(format!("https://itunes.apple.com/{what}?{}", crate::system::query(&given))).stdin(Stdio::null()).kill_on_drop(true).output().await.map_err(|e| format!("could not run curl: {e}"))?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().into());
     }
@@ -264,23 +304,25 @@ fn entries(json: &[u8]) -> Option<Vec<Entry>> {
 
 // ── Finding the song among the answers ────────────────────────────────────────
 
-/// A song on one album of the catalogue.
+/// A song on one album of the catalogue, or an album.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct Entry {
-    track_id: u64,
-    track_name: String,
-    track_time_millis: f64,
-    artist_id: u64,
-    artist_name: String,
+pub struct Entry {
+    pub track_id: u64,
+    pub track_name: String,
+    pub track_time_millis: f64,
+    pub artist_id: u64,
+    pub artist_name: String,
     /// These go up with time.
-    collection_id: u64,
-    collection_name: String,
+    pub collection_id: u64,
+    pub collection_name: String,
     /// The album's artist, where that is another one.
-    collection_artist_name: String,
-    track_count: u32,
-    primary_genre_name: String,
-    artwork_url100: String,
+    pub collection_artist_name: String,
+    pub track_count: u32,
+    pub primary_genre_name: String,
+    pub artwork_url100: String,
+    /// "2026-12-23T08:00:00Z"
+    pub release_date: String,
 }
 
 /// What an album is to a song, from the best to show it with to the worst.
@@ -345,7 +387,7 @@ impl Question {
         if e.home(&self.title) == Home::None || !self.album.is_empty() && !self.album_is(e) {
             return answer;
         }
-        Answer { album: e.album(), art: e.artwork_url100.replace("100x100bb", "600x600bb"), ..answer }
+        Answer { album: e.album(), art: e.art(), ..answer }
     }
 
     /// No album but the one its file names, if any.
@@ -355,8 +397,12 @@ impl Question {
 }
 
 impl Entry {
+    pub fn art(&self) -> String {
+        self.artwork_url100.replace("100x100bb", "600x600bb")
+    }
+
     /// The album's name, without "- EP" or that its sound was refreshed.
-    fn album(&self) -> String {
+    pub fn album(&self) -> String {
         let name = self.collection_name.trim_end_matches(" - EP").trim_end_matches(" - Single");
         match name.rfind(['(', '[']) {
             Some(i) if name[i..].to_lowercase().contains("remaster") => name[..i].trim().into(),

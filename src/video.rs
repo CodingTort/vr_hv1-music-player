@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -143,6 +143,10 @@ type Found = (Instant, Arc<Info>);
 static KNOWN: Mutex<Option<HashMap<String, Found>>> = Mutex::new(None);
 const LINKS_LAST: Duration = Duration::from_secs(5 * 60 * 60);
 
+/// How often new links are asked for before a video counts as failed: YouTube
+/// refuses some of those it has just given out.
+pub const TRIES: u8 = 3;
+
 pub fn forget(id: &str) {
     if let Some(k) = KNOWN.lock().unwrap().as_mut() {
         k.remove(id);
@@ -152,7 +156,7 @@ pub fn forget(id: &str) {
 /// What yt-dlp knows about a video.
 async fn ask(id: &str, how: &[&str]) -> Result<RawVideo, String> {
     let cfg = crate::config::get();
-    let run = tokio::process::Command::new(&cfg.yt_dlp_path)
+    let run = crate::system::async_command(&cfg.yt_dlp_path)
         .args(["--no-warnings", "--ignore-config", "--no-playlist", "-J"])
         .args(how)
         .arg(format!("https://www.youtube.com/watch?v={id}"))
@@ -163,7 +167,7 @@ async fn ask(id: &str, how: &[&str]) -> Result<RawVideo, String> {
         .await
         .map_err(|_| "YouTube took too long to answer".to_string())?
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "Videos need yt-dlp (sudo pacman -S yt-dlp)".to_string(),
+            std::io::ErrorKind::NotFound => "Videos need yt-dlp, which this computer doesn't have yet".to_string(),
             _ => format!("could not run yt-dlp: {e}"),
         })?;
     if !out.status.success() {
@@ -202,8 +206,8 @@ pub async fn info(id: &str) -> Result<Arc<Info>, String> {
 
 async fn opens_to_the_end(f: &Format) -> bool {
     let last = f.size.saturating_sub(1);
-    let mut curl = tokio::process::Command::new("curl");
-    curl.args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "4", "-r", &format!("{last}-{last}")]);
+    let mut curl = crate::system::async_command("curl");
+    curl.args(["-s", "-o", if cfg!(windows) { "NUL" } else { "/dev/null" }, "-w", "%{http_code}", "--max-time", "4", "-r", &format!("{last}-{last}")]);
     for h in f.headers.lines() {
         curl.args(["-H", h]);
     }
@@ -299,7 +303,7 @@ impl Decoder {
             };
             let mut result = attempt(from);
             // A new link that isn't open yet: knock again.
-            while result.as_ref().is_err_and(|e| e.contains("403")) && !stopped() && unix_now() < s.format.opens + 3 {
+            while result.is_err() && !stopped() && unix_now() < s.format.opens + 3 {
                 std::thread::sleep(Duration::from_millis(400));
                 result = attempt(if playing { from + began.elapsed() } else { from });
             }
@@ -334,7 +338,7 @@ fn decode(s: &Source, from: Duration, feed: &Feed, slot: &Mutex<Option<Child>>) 
     let f = &s.format;
     // On a frame's own time, or the first one would be shown a little early.
     let from = Duration::from_secs_f64((from.as_secs_f64() * f.fps as f64 - 0.01).ceil().max(0.0) / f.fps as f64);
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = crate::system::command("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
     if s.hardware {
         cmd.args(["-hwaccel", "auto"]);
@@ -355,7 +359,7 @@ fn decode(s: &Source, from: Duration, feed: &Feed, slot: &Mutex<Option<Child>>) 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "Videos need ffmpeg (sudo pacman -S ffmpeg)".to_string(),
+        std::io::ErrorKind::NotFound => "Videos need ffmpeg, which this computer doesn't have yet".to_string(),
         _ => format!("could not run ffmpeg: {e}"),
     })?;
     let (Some(mut out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) else { return Err("ffmpeg has no output".into()) };
@@ -365,6 +369,7 @@ fn decode(s: &Source, from: Duration, feed: &Feed, slot: &Mutex<Option<Child>>) 
     }
     // A bigger pipe: a frame arrives in a few reads instead of fifty.
     // SAFETY: a plain fcntl on a pipe we own; failing changes nothing.
+    #[cfg(target_os = "linux")]
     unsafe {
         libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&out), libc::F_SETPIPE_SZ, 1 << 20);
     }
@@ -606,7 +611,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("player-video-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join("clip.mkv");
-        let made = Command::new("ffmpeg")
+        let made = crate::system::command("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=s=64x64:r=25:d=12,format=yuv420p,geq=lum='16+mod(N,200)':cb=128:cr=128", "-c:v", "ffv1"])
             .arg(&clip)
             .status();

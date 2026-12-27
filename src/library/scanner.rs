@@ -1,4 +1,6 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -18,19 +20,57 @@ const COVER_FILENAMES: &[&str] = &[
     "folder.png", "Folder.png",
 ];
 
+/// When the music folder and those in it were changed last, all in one number,
+/// as of the last scan.
+static SCANNED: AtomicU64 = AtomicU64::new(0);
+
+fn entries(dir: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
+    WalkDir::new(dir).follow_links(true).into_iter().filter_map(|e| e.ok())
+}
+
+fn is_audio(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.to_lowercase().as_str()))
+}
+
+fn changed_at(entry: &walkdir::DirEntry) -> Option<std::time::SystemTime> {
+    entry.metadata().ok()?.modified().ok()
+}
+
+fn folder_times(dir: &Path) -> u64 {
+    // (In whatever order they come.)
+    entries(dir).filter(|e| e.file_type().is_dir()).fold(1, |all, e| {
+        let mut hash = DefaultHasher::new();
+        (e.path(), changed_at(&e)).hash(&mut hash);
+        all ^ hash.finish()
+    })
+}
+
+/// Whether files were put into the music folder, or taken out of it, since it
+/// was scanned. Waits while somebody is still writing there.
+pub fn has_changed(dir: &Path) -> bool {
+    const PAUSE: Duration = Duration::from_secs(3);
+    for _ in 0..100 {
+        let before = SCANNED.load(Relaxed);
+        if before == 0 || folder_times(dir) == before {
+            return false;
+        }
+        let files: Vec<_> = entries(dir).filter(|e| e.file_type().is_file()).collect();
+        // (A drive that isn't there just now isn't an empty library.)
+        if !files.iter().any(|f| is_audio(f.path())) {
+            return false;
+        }
+        if !files.iter().any(|f| changed_at(f).and_then(|t| t.elapsed().ok()).is_some_and(|ago| ago < PAUSE)) {
+            return true;
+        }
+        std::thread::sleep(PAUSE);
+    }
+    false
+}
+
 /// Every song in `dir` and its folders, by album, disc, number and title.
 pub fn scan_folder(dir: &Path) -> Vec<Track> {
-    let files: Vec<PathBuf> = WalkDir::new(dir)
-        .follow_links(true)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter_map(|entry| {
-            let path = entry.path().to_path_buf();
-            let ext = path.extension()?.to_str()?.to_lowercase();
-            AUDIO_EXTENSIONS.contains(&ext.as_str()).then_some(path)
-        })
-        .collect();
+    SCANNED.store(folder_times(dir), Relaxed);
+    let files: Vec<PathBuf> = entries(dir).filter(|e| e.file_type().is_file() && is_audio(e.path())).map(|e| e.into_path()).collect();
 
     // Reading tags is mostly waiting for the disk: do several at a time.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
@@ -153,14 +193,16 @@ fn read_tags(path: &Path, library: &Path) -> Result<TrackInfo> {
     let year = tags.and_then(|t| t.year());
 
     // yt-dlp writes the song's link in a "purl" tag and as the comment (of an
-    // MP3, lofty only passes on the comment). Other tags may hold links too: a
-    // description often leads to other videos.
+    // MP3, lofty only passes on the comment, which ffmpeg before 9.1 didn't write
+    // as a real one). Other tags may hold links too: a description often leads
+    // to other videos.
     let yt_id = tags.and_then(|t| {
         let links = t.items().filter_map(|i| {
             let id = i.value().text().filter(|t| !t.trim().contains(char::is_whitespace)).and_then(youtube_id)?;
             let rank = match i.key() {
                 ItemKey::Unknown(k) if k.eq_ignore_ascii_case("purl") => 0,
                 ItemKey::Comment => 1,
+                ItemKey::Unknown(k) if k.eq_ignore_ascii_case("comment") => 1,
                 _ => 2,
             };
             Some((rank, id))
@@ -272,6 +314,27 @@ fn cover_from_folder(path: &Path) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_files_are_noticed() {
+        let dir = std::env::temp_dir().join(format!("player-folder-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Artist/Album")).unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        let file = |name: &str| std::fs::File::create(dir.join(name)).unwrap().set_modified(old).unwrap();
+        file("a.mp3");
+        assert!(!has_changed(&dir), "not scanned yet");
+        scan_folder(&dir);
+        assert!(!has_changed(&dir));
+        file("Artist/Album/b.FLAC");
+        assert!(has_changed(&dir));
+        scan_folder(&dir);
+        assert!(!has_changed(&dir));
+        // Nothing left: more likely a drive that isn't there.
+        std::fs::remove_file(dir.join("a.mp3")).unwrap();
+        std::fs::remove_file(dir.join("Artist/Album/b.FLAC")).unwrap();
+        assert!(!has_changed(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A song whose description links to other videos is still itself.
     #[test]

@@ -4,36 +4,79 @@ All notable changes to this project. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [3.0.0] - 2026-12-27
+
+The player for all your devices: Windows and macOS besides Linux, and an app for your phone. And everything that
+people miss in the big streaming apps, or wish were different there.
 
 ### Added
 
-- **Artists with their own picture**: the one they chose for their YouTube channel, instead of a song's cover.
-  Right-click an artist to switch between the two. Albums get their real covers.
-- **Albums and genres are found by themselves** for songs from YouTube, and for others whose file names none, in
-  Apple's public music catalogue. That replaces wrong ones such as a song's own title as its album, or the genre
-  "Music". Your files aren't changed, and what you type in yourself always counts more. A switch in the settings
-  turns it off, together with the pictures (`look_up`).
-- **Delete albums and genres** (right-click → **Delete…**; terminal: `X`). Their songs stay in the library; for an
-  album, a second button deletes them too, with the 3-day backup. The settings bring deleted ones back.
-- **Revert to default** in the settings, for each group and for a whole page, with **Undo**. Terminal: `r` on a
-  setting.
+**On more devices**
+- **Windows and macOS**, with an installer or as a folder, media keys, notifications and, on Windows, an icon beside the
+  clock. The programs for YouTube are fetched by the player itself, if you agree.
+- **Linux packages** for Debian, Ubuntu, Fedora, openSUSE and Arch, an AppImage, and programs that run on systems from
+  2020 on (glibc 2.31) instead of only the newest.
+- **An app for your phone** (iPhone and Android), served by your own computer: library, search, playlists, lyrics,
+  YouTube, songs kept on the phone, and a remote control for the computer. **Settings › Phone** shows a picture to scan.
+
+**Playing**
+- **A fair shuffle**: every song once, artists spread out, and what was heard lately comes later.
+- **No gaps** between songs, **crossfade** up to 12 seconds, **the same loudness** for all songs, a 10-band
+  **equaliser**, **speed**, a **sleep timer** that fades out, and the choice of the **sound output**.
+- It **carries on** with the queue, the song and the second it was closed at. When the queue is over it stops, or goes on
+  with songs that fit.
+- **“Don't play this”** for songs and artists. **Play songs like this** for a radio from any song.
+- **Drag** songs in the queue, in playlists and onto playlists; keep the queue as a playlist.
+- **Mini player** (`i`), and closing the window can leave the music on.
+
+**Finding music**
+- **Home** has mixes of your own songs, new every day, songs from YouTube that go with them, and **new releases** by your
+  artists. An artist's page has **all releases**, by date.
+- **Search that forgives** missing accents and apostrophes, typos, romaji and pinyin, and finds words from the lyrics.
+- **Songs from YouTube play at once**, without being added first.
+- **Playlists from Spotify, Apple Music, YouTube Music, Deezer and others**, and lists such as M3U: songs you have are
+  linked, and the others wait in the playlist.
+- **Your listening**: figures for the last 7 or 30 days, this year and all time, and a picture of them to share.
+- **Songs you have twice** are found, and new files in the music folder are noticed by themselves.
+
+**Lyrics**
+- **Other lyrics…**: choose from a list, or paste your own. They are part of your library and of the backup.
+- **Share a line as a picture**, copy it, or say that it is being sung right now, with a right click.
+- Font, thickness and colour of the lyrics.
+
+**Your player**
+- **Ready-made looks**, your own colours, looks to share as a line of text, all **shortcuts** changeable, the order of the
+  sidebar, the player bar's buttons and the Home page, more visualisers, a turning record as the cover, moving colours
+  behind Now Playing, an own greeting, the page to start with, and the size of covers.
+- **Own pictures** for playlists, artists, albums and genres.
+- **Artists with the picture of their YouTube channel**, and albums with their real covers.
+- **Albums and genres are found by themselves** for songs from YouTube, in Apple's public music catalogue, and can be
+  deleted. What you type in yourself always counts more.
+- **Revert to default** in the settings, for each group and for a whole page, with **Undo**.
+- **A backup** of everything but the songs in one file, also to move to another computer.
+- **Discord status** (off until you switch it on), and a note when there is a new version.
 
 ### Changed
 
-- **Layouts glide** instead of jumping: the sidebar, the lyrics, the side they are on, the player bar, the
-  progress line, the size of the cards, and opening and closing the Now Playing page.
-- **The visualiser shows what you hear**: it now keeps time with the sound that leaves the speakers, taking the
-  delay of the output (such as Bluetooth headphones) into account, and is drawn 60 times a second instead of 30. With
-  the lyrics beside it, that takes 5% of a processor core instead of 3.5%.
-- **Lyrics and videos wait for the sound** in the same way, so on slow outputs such as Bluetooth headphones they no
-  longer run ahead. If you corrected a song's lyrics by hand because of that, check it again.
-- `Ctrl+F` and `/` also work on the Now Playing page: they take you back to the library.
+- **Right-clicking a line of the lyrics opens a menu.** What it did before, telling that the line is being sung now, is in
+  there.
+- **New users get songs from YouTube as M4A**, which is what YouTube has: nothing is lost by converting, and they
+  arrive sooner. Your own setting stays.
+- **The window and the terminal client can be open at the same time.** Neither undoes the other's changes.
+- A second start brings the player that is already open to the front.
+- A song counts as played after 30 seconds, or half of it, instead of at once.
+- **kakasi, MeCab and ICU aren't needed any more.** The player reads Japanese itself, with a dictionary it fetches when a
+  Japanese song first needs it.
+- **Layouts glide** instead of jumping, and the visualiser, the lyrics and videos keep time with the sound that leaves the
+  speakers, also with Bluetooth headphones. If you corrected a song's lyrics by hand because of that, check it again.
+- The phone page listens in the home network only if you allow it, and never where the whole internet can reach it.
 
 ### Fixed
 
-- The progress line along the player bar's edge follows its round corners.
-- A song list stays where it was when you come back from the Now Playing page, and search results start at the top.
+- Videos whose link is refused by YouTube are asked for again instead of staying black.
+- `Ctrl+F` and `/` also work on the Now Playing page. After playing a search result, the shortcuts work at once.
+- `?` opens the list of shortcuts instead of the search, and the shortcuts work on German, Russian and other keyboards.
+- A song list stays where it was when you come back from the Now Playing page.
 
 ## [2.0.0] - 2026-12-26
 
@@ -259,6 +302,7 @@ The first release of this fork, based on [lavanda](https://github.com/sheep-farm
 - Lyrics uploads with a translation woven in highlighted the translation.
 - Leftover `notify-send` processes piled up.
 
+[3.0.0]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v3.0.0
 [2.0.0]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v2.0.0
 [1.4.0]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v1.4.0
 [1.3.1]: https://github.com/CodingTort/vr_hv1-music-player/releases/tag/v1.3.1

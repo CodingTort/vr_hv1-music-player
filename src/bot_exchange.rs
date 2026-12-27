@@ -69,8 +69,9 @@ pub fn queue_file(dir: &Path) -> PathBuf {
 
 fn missing_dir(dir: &Path) -> String {
     format!(
-        "Discord bot data folder not found: {} (set bot_data_dir in ~/.config/lavanda/config.toml)",
-        dir.display()
+        "Discord bot data folder not found: {} (set bot_data_dir in {})",
+        dir.display(),
+        crate::config::config_path().display()
     )
 }
 
@@ -148,7 +149,7 @@ pub fn read_queue(dir: &Path) -> Result<(String, Vec<Row>), String> {
         } else {
             title
         };
-        rows.push(Row { id, title, artist });
+        rows.push(Row { id, title, artist, ..Row::default() });
     }
     let name = queue
         .playlist_name
@@ -205,7 +206,7 @@ mod tests {
         let (name, rows) = read_queue(&dir).unwrap();
         assert_eq!(name, "My Mix");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], Row { id: "abcdefghijk".into(), title: "One".into(), artist: "Artist A".into() });
+        assert_eq!(rows[0], Row { id: "abcdefghijk".into(), title: "One".into(), artist: "Artist A".into(), ..Row::default() });
         assert_eq!(rows[1].id, "bcdefghijkl");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -238,7 +239,7 @@ mod tests {
         assert_eq!(name, "Discord bot queue");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].title, "One");
-        assert_eq!(rows[1], Row { id: "bcdefghijkl".into(), title: "bcdefghijkl".into(), artist: String::new() });
+        assert_eq!(rows[1], Row { id: "bcdefghijkl".into(), title: "bcdefghijkl".into(), ..Row::default() });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

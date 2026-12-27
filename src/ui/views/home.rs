@@ -5,13 +5,16 @@ use iced::widget::{button, column, container, hover, mouse_area, row, scrollable
 use iced::{Alignment, Center, Fill, Point, Rectangle, Size};
 
 use super::songs::{list_height, thin};
-use super::{chip, cover, group_cover, heading, labelled, one_line, quiet, text, El};
+use super::{chip, collage, cover, group_cover, heading, labelled, one_line, quiet, text, El};
 use crate::app::{count, App, Group, Menu, Message, Page, SongRef, LIST_ID};
+use crate::mixes::Mix;
 use crate::ui::widgets::placed::{Place, Placed};
 use crate::ui::{icons, theme};
 
 const GAP: f32 = 18.0;
 const SIDE: f32 = 24.0;
+/// The name of a page of cards.
+const HEAD: f32 = 84.0;
 
 /// Rows of cards that fill the page, `n` on each.
 #[derive(Clone, Copy)]
@@ -24,7 +27,7 @@ struct Rows {
 impl Rows {
     fn on(app: &App, page_width: f32) -> Self {
         let width = page_width - 2.0 * SIDE;
-        let want = if app.cfg.density == "compact" { 124.0 } else { 150.0 };
+        let want = app.cfg.card_size.clamp(90.0, 300.0) * if app.cfg.density == "compact" { 0.83 } else { 1.0 };
         let n = (((width + GAP) / (want + GAP)).floor() as usize).max(2);
         Rows { n, size: (width - GAP * (n - 1) as f32) / n as f32 }
     }
@@ -41,7 +44,7 @@ impl Rows {
 
 /// The rows as they were and as they will be, while the page gets wider or
 /// narrower, and how far that is.
-struct Cards {
+pub struct Cards {
     from: Rows,
     to: Rows,
     done: f32,
@@ -53,7 +56,7 @@ pub fn card_size(app: &App) -> f32 {
 }
 
 impl Cards {
-    fn of(app: &App) -> Self {
+    pub fn of(app: &App) -> Self {
         let (from, done) = app.glide.progress();
         let to = Rows::on(app, app.page_width());
         let from = if done < 1.0 { Rows { size: app.card_size, ..Rows::on(app, app.page_width_in(from)) } } else { to };
@@ -65,8 +68,24 @@ impl Cards {
         if self.done < 1.0 { from + (to - from) * self.done } else { to }
     }
 
-    fn size(&self) -> f32 {
+    pub fn size(&self) -> f32 {
         self.mix(|r| r.size)
+    }
+
+    /// A page of `count` cards under `head`. Like the song lists, only what
+    /// is in view is built.
+    pub fn page<'a>(&self, app: &'a App, head: El<'a>, count: usize, card: impl Fn(usize) -> El<'a>) -> El<'a> {
+        let height = self.mix(|r| count.div_ceil(r.n) as f32 * r.height());
+        // Those that come into view or leave it, too.
+        let seen = [self.from, self.to].map(|r| {
+            let row = |y: f32| ((y - HEAD) / r.height()).max(0.0) as usize * r.n;
+            (row(app.scroll), row(app.scroll + list_height(app)) + r.n)
+        });
+        let first = seen[0].0.min(seen[1].0).min(count);
+        let last = seen[0].1.max(seen[1].1).min(count);
+        let content = column![container(head).height(HEAD).align_y(Center), self.show(first, (first..last).map(card).collect(), height)].padding([0.0, SIDE]).width(Fill);
+        let list = scrollable(content).id(LIST_ID).width(Fill).height(Fill).direction(thin()).style(theme::scrollbar);
+        list.on_scroll(|v| Message::Scrolled(v.absolute_offset().y)).into()
     }
 
     /// Cards number `first` and on, each on its way from the old place to
@@ -91,17 +110,28 @@ impl Cards {
 }
 
 /// A cover with a name under it, and a play button while pointed at.
-fn card<'a>(picture: El<'a>, title: String, below: String, size: f32, open: Message, play: Message, menu: Menu, round: bool) -> El<'a> {
+pub fn card<'a>(picture: El<'a>, title: String, below: String, size: f32, open: Message, play: Message, menu: Option<Menu>, round: bool) -> El<'a> {
     let play = container(button(icons::filled(icons::PLAY_ARROW, 26.0)).padding(10).style(theme::primary).on_press(play)).width(size).height(size).padding(10).align_x(Alignment::End).align_y(Alignment::End);
     let words = column![one_line(title, 14.0).weight(Weight::Semibold), quiet(below, 12.5)].width(size).align_x(if round { Center } else { Alignment::Start });
     let body = column![hover(picture, play), words].spacing(8);
-    mouse_area(button(body).padding(0).style(|_, _| button::Style { text_color: theme::text(), ..Default::default() }).on_press(open)).on_right_press(Message::OpenMenu(menu)).into()
+    let card = button(body).padding(0).style(|_, _| button::Style { text_color: theme::text(), ..Default::default() }).on_press(open);
+    match menu {
+        Some(menu) => mouse_area(card).on_right_press(Message::OpenMenu(menu)).into(),
+        None => card.into(),
+    }
 }
 
 fn song_card<'a>(app: &'a App, song: &SongRef, size: f32, from: &Page) -> El<'a> {
     let path = song.path().to_path_buf();
     let play = Message::PlayFrom(from.clone(), Some(path.clone()));
-    card(cover(app, song.path(), size, theme::small_radius()), song.title.clone(), song.artist.clone(), size, play.clone(), play, Menu::Songs(vec![path]), false)
+    card(cover(app, song.path(), size, theme::small_radius()), song.title.clone(), song.artist.clone(), size, play.clone(), play, Some(Menu::Songs(vec![path])), false)
+}
+
+/// A song from YouTube that goes with what is played most.
+fn new_card<'a>(app: &'a App, song: &SongRef, size: f32) -> El<'a> {
+    let play = Message::PlayGuest(song.clone());
+    let path = song.path().to_path_buf();
+    card(cover(app, song.path(), size, theme::small_radius()), song.title.clone(), song.artist.clone(), size, play.clone(), play, Some(Menu::Songs(vec![path])), false)
 }
 
 fn group_card<'a>(app: &'a App, g: &Group, size: f32, page: fn(String) -> Page) -> El<'a> {
@@ -110,7 +140,12 @@ fn group_card<'a>(app: &'a App, g: &Group, size: f32, page: fn(String) -> Page) 
     let below = if is_album { g.artist.clone() } else { count(g.count, "song", "songs") };
     let round = matches!(here, Page::Artist(_));
     let radius = if round { size / 2.0 } else { theme::small_radius() };
-    card(group_cover(app, g, size, radius), g.name.clone(), below, size, Message::Go(here.clone()), Message::PlayFrom(here.clone(), None), Menu::Group(here), round)
+    card(group_cover(app, g, size, radius), g.name.clone(), below, size, Message::Go(here.clone()), Message::PlayFrom(here.clone(), None), Some(Menu::Group(here)), round)
+}
+
+fn mix_card<'a>(app: &'a App, mix: &'a Mix, size: f32) -> El<'a> {
+    let here = Page::Mix(mix.name.clone());
+    card(collage(app, &mix.songs, size, theme::small_radius()), mix.name.clone(), mix.who(), size, Message::Go(here.clone()), Message::PlayFrom(here, None), Some(Menu::Mix(mix.name.clone())), false)
 }
 
 pub fn section_name(id: &str) -> &'static str {
@@ -126,6 +161,7 @@ pub fn section_name(id: &str) -> &'static str {
 pub fn view(app: &App) -> El<'_> {
     use chrono::Timelike;
     let hello = match chrono::Local::now().hour() {
+        _ if !app.cfg.greeting.trim().is_empty() => app.cfg.greeting.as_str(),
         5..=11 => "Good morning",
         12..=17 => "Good afternoon",
         _ => "Good evening",
@@ -141,6 +177,7 @@ pub fn view(app: &App) -> El<'_> {
                 labelled(icons::FOLDER_OPEN, "Choose folder", theme::secondary, Message::PickFolder),
             ]
             .spacing(12),
+            button(quiet("Coming from Spotify or another player?", 13.0)).padding([8, 14]).style(theme::ghost).on_press(Message::FromElsewhere),
         ];
         return container(welcome.spacing(8).align_x(Center)).center(Fill).into();
     }
@@ -157,6 +194,20 @@ pub fn view(app: &App) -> El<'_> {
     }
     page = page.push(top);
 
+    let mut released = (!app.new_releases.is_empty()).then(|| {
+        let shown = app.new_releases.iter().take(n).map(|r| super::releases::new_card(app, r, size)).collect();
+        column![heading("New releases", 19.0), quiet("By artists in your music", 12.5), space().height(12), cards.show(0, shown, size + 44.0)]
+    });
+    let mut mixes = (!app.mixes.is_empty()).then(|| {
+        let shown = app.mixes.iter().take(n).map(|m| mix_card(app, m, size)).collect();
+        column![heading("Made for you", 19.0), quiet("Mixes of your own songs, new every day", 12.5), space().height(12), cards.show(0, shown, size + 44.0)]
+    });
+    let mut new = (app.cfg.discover && !app.discover.is_empty()).then(|| {
+        let songs = app.discover.iter().take(n).map(|s| new_card(app, s, size)).collect();
+        let anew: El<'_> = if app.discovering { quiet("Looking…", 13.0).into() } else { chip("Others", false, Message::Discover(true)) };
+        let head = row![column![heading("New for you", 19.0), quiet("From YouTube, picked to go with what you play most", 12.5)].width(Fill), anew].align_y(Center);
+        column![head, cards.show(0, songs, size + 44.0)].spacing(14)
+    });
     for id in &app.cfg.home_sections {
         let see_all = |p: Page| Message::Go(p);
         let (row_of, all): (Vec<El<'_>>, Page) = match id.as_str() {
@@ -176,19 +227,20 @@ pub fn view(app: &App) -> El<'_> {
         }
         let head = row![heading(section_name(id), 19.0).width(Fill), chip("See all", false, see_all(all))].align_y(Center);
         page = page.push(column![head, cards.show(0, row_of, size + 44.0)].spacing(14));
+        // From the second place on.
+        page = page.push(mixes.take()).push(new.take()).push(released.take());
     }
+    page = page.push(mixes).push(new).push(released);
     scrollable(page).id(LIST_ID).width(Fill).height(Fill).direction(thin()).style(theme::scrollbar).into()
 }
 
-/// All artists, albums or genres. Like the song lists, only what is in view
-/// is built.
+/// All artists, albums or genres.
 pub fn grid(app: &App) -> El<'_> {
     let (title, groups, page): (_, _, fn(String) -> Page) = match app.page {
         Page::Artists => ("Artists", &app.artists, Page::Artist),
         Page::Albums => ("Albums", &app.albums, Page::Album),
         _ => ("Genres", &app.genres, Page::Genre),
     };
-    const HEAD: f32 = 84.0;
     let cards = Cards::of(app);
     let size = cards.size();
     let is_artists = app.page == Page::Artists;
@@ -211,16 +263,5 @@ pub fn grid(app: &App) -> El<'_> {
         let empty = column![icons::icon(icons::ALBUM, 44.0).color(theme::overlay0()), heading(say, 17.0), text(more).size(13.5).color(theme::subtext()).center()].spacing(8).align_x(Center);
         return column![head, container(empty).center_x(Fill).padding([60, 24])].padding([0.0, SIDE]).into();
     }
-    let height = cards.mix(|r| groups.len().div_ceil(r.n) as f32 * r.height());
-    // Those that come into view or leave it, too.
-    let seen = [cards.from, cards.to].map(|r| {
-        let row = |y: f32| ((y - HEAD) / r.height()).max(0.0) as usize * r.n;
-        (row(app.scroll), row(app.scroll + list_height(app)) + r.n)
-    });
-    let first = seen[0].0.min(seen[1].0).min(groups.len());
-    let last = seen[0].1.max(seen[1].1).min(groups.len());
-    let shown = groups[first..last].iter().map(|g| group_card(app, g, size, page)).collect();
-    let content = column![head, cards.show(first, shown, height)].padding([0.0, SIDE]).width(Fill);
-    let list = scrollable(content).id(LIST_ID).width(Fill).height(Fill).direction(thin()).style(theme::scrollbar);
-    list.on_scroll(|v| Message::Scrolled(v.absolute_offset().y)).into()
+    cards.page(app, head.into(), groups.len(), |i| group_card(app, &groups[i], size, page))
 }

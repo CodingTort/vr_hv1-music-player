@@ -3,14 +3,16 @@
 
 use iced::font::Weight;
 use iced::widget::{button, checkbox, column, container, image, mouse_area, opaque, row, scrollable, space, stack, text_input};
-use iced::{Alignment, Center, ContentFit, Element, Fill, Length};
+use iced::{Center, ContentFit, Element, Fill, Length};
 
+use super::share::MOST_LINES;
 use super::songs::thin;
 use super::{heading, icon_button, one_line, placeholder, quiet, scrim, text, El};
-use crate::app::{count, App, Dialog, Message, Page, PlaylistDialog, Tag, TagEditor, YtSearch, DIALOG_ID, TAGS};
+use crate::app::{count, App, Dialog, KeyEditor, Message, OtherLyrics, Page, PlaylistDialog, Set, Shown, Tag, TagEditor, YtSearch, DIALOG_ID, TAGS};
 use crate::catalog::Kind;
+use crate::defaults::Part;
 use crate::persist;
-use crate::ui::{icons, theme};
+use crate::ui::{icons, keys, theme};
 
 pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> El<'a> {
     let (width, content): (f32, El<'a>) = match dialog {
@@ -19,7 +21,10 @@ pub fn view<'a>(app: &'a App, dialog: &'a Dialog) -> El<'a> {
         Dialog::DeleteGroup(page) => (500.0, delete_group(app, page)),
         Dialog::Tags(d) => (520.0, tags(d)),
         Dialog::Youtube(d) => (940.0, youtube(app, d)),
-        Dialog::Shortcuts => (640.0, shortcuts()),
+        Dialog::Shortcuts(editor) => (740.0, shortcuts(app, editor)),
+        Dialog::ForgetHistory => (440.0, forget()),
+        Dialog::Lyrics(d) => (640.0, lyrics(app, d)),
+        Dialog::Share(what, picture) => (460.0, share(app, what, picture.as_ref().map(|(shown, _)| shown))),
     };
     let window = container(content).padding(22).width(width).max_height(app.window.height - 32.0).style(theme::popup);
     stack![scrim(Message::CloseDialog, true), container(opaque(window)).center(Fill).padding(16)].into()
@@ -117,6 +122,11 @@ fn delete_group<'a>(app: &'a App, page: &'a Page) -> El<'a> {
     column![title(format!("Delete the {what} “{name}”?")), text(note).size(13.5).color(theme::subtext()), list, end.align_y(Center)].spacing(16).into()
 }
 
+fn forget<'a>() -> El<'a> {
+    let note = "Which songs you heard, when and for how long is deleted from this computer for good. Your songs, playlists and likes stay.";
+    column![title("Forget what you listened to?"), text(note).size(13.5).color(theme::subtext()), buttons(action("Forget it all", theme::danger, Some(Message::ForgetHistory)))].spacing(16).into()
+}
+
 // ── Details ───────────────────────────────────────────────────────────────────
 
 fn tags(d: &TagEditor) -> El<'_> {
@@ -130,6 +140,7 @@ fn tags(d: &TagEditor) -> El<'_> {
         let input = if tag == Tag::Title { input.id(DIALOG_ID) } else { input };
         let mut line = row![checkbox(on).on_toggle(move |v| Message::TagOn(tag, v)).size(17).style(theme::checkbox), text(label).size(13).width(96).color(theme::subtext()), input].spacing(10).align_y(Center);
         if tag == Tag::Cover {
+            line = line.push(icon_button(icons::FOLDER_OPEN, 18.0, "Choose a picture", Some(Message::TagPickCover)));
             line = line.push(icon_button(icons::SEARCH, 18.0, "Find a cover online", Some(Message::TagSearchCover)));
         }
         fields = fields.push(line);
@@ -174,7 +185,7 @@ fn youtube<'a>(app: &'a App, d: &'a YtSearch) -> El<'a> {
     };
 
     let mut note: Option<Element<'a, Message>> = None;
-    if let Some(e) = d.preflight_error.as_ref().or(d.error.as_ref()) {
+    if let Some(e) = &d.error {
         note = Some(row![icons::icon(icons::ERROR, 18.0).color(theme::red()), text(e.as_str()).size(13).color(theme::red()).width(Fill)].spacing(8).align_y(Center).into());
     } else if let Some(s) = &d.status {
         note = Some(quiet(s.clone(), 13.0).into());
@@ -206,6 +217,9 @@ fn youtube<'a>(app: &'a App, d: &'a YtSearch) -> El<'a> {
         None => results,
     };
 
+    if let Some(tools) = super::tools(app) {
+        return column![title("Add music"), tools].spacing(14).into();
+    }
     let mut c = column![title("Add music"), row![search, go].spacing(10).align_y(Center)].spacing(14);
     if let Some(list) = &d.list_title {
         let all = action("Add all as a playlist", theme::secondary, Some(Message::YtDownloadAll));
@@ -217,49 +231,87 @@ fn youtube<'a>(app: &'a App, d: &'a YtSearch) -> El<'a> {
     c.push(container(body).height((app.window.height - 250.0).clamp(180.0, 480.0))).into()
 }
 
+// ── Lyrics ────────────────────────────────────────────────────────────────────
+
+fn lyrics<'a>(app: &'a App, d: &'a OtherLyrics) -> El<'a> {
+    let search = field("Title and artist", &d.query).id(DIALOG_ID).on_input(Message::LyricsQuery).on_submit(Message::LyricsSearch);
+    let looking = d.found.is_none();
+    let go = action(if looking { "Looking…" } else { "Search" }, theme::primary, (!looking && !d.query.trim().is_empty()).then_some(Message::LyricsSearch));
+    let secs = d.song.track.duration.as_secs_f64();
+
+    let line = |i: usize, o: &'a crate::lyrics::Offer| -> El<'a> {
+        let start = column(o.start.iter().map(|l| one_line(l.as_str(), 14.0).weight(Weight::Medium).width(Fill).into())).width(Fill);
+        let by = [o.title.as_str(), o.artist.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let kind = match () {
+            _ if o.fits(secs) => one_line("In time with the song", 12.5).color(theme::green()),
+            _ if o.synced => one_line("Timed for another length", 12.5).color(theme::subtext()),
+            _ => one_line("Only the words", 12.5).color(theme::subtext()),
+        };
+        let length = if o.secs > 0.0 { format!("{}:{:02}", o.secs as u32 / 60, o.secs as u32 % 60) } else { String::new() };
+        let about = [o.lang.map(crate::lang::name).unwrap_or_default().to_string(), length].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+        let side = column![kind, quiet(about, 12.5)].align_x(iced::Right).spacing(2);
+        let body = row![column![start, quiet(by, 12.5)].spacing(2).width(Fill), side].spacing(14).align_y(Center);
+        button(body).padding([8, 12]).width(Fill).style(theme::row(false)).on_press(Message::LyricsChoose(i)).into()
+    };
+    let say = |glyph, what: String| -> El<'a> { container(column![icons::icon(glyph, 40.0).color(theme::overlay0()), text(what).size(13.5).color(theme::subtext()).center()].spacing(10).align_x(Center)).center(Fill).into() };
+    let body = match &d.found {
+        None => say(icons::LYRICS, "Looking…".into()),
+        Some(Err(e)) => say(icons::ERROR, e.clone()),
+        Some(Ok(offers)) if offers.is_empty() => say(icons::LYRICS, "Nothing here for these words. Try the title alone, or the name it has in its own language. You can also copy the lyrics from anywhere and paste them.".into()),
+        Some(Ok(offers)) => scrollable(column(offers.iter().enumerate().map(|(i, o)| line(i, o))).spacing(2).padding(iced::Padding::ZERO.right(10))).height(Fill).direction(thin()).style(theme::scrollbar).into(),
+    };
+    let others = row![
+        action("Paste from the clipboard", theme::secondary, Some(Message::LyricsPaste)),
+        action("Choose automatically again", theme::secondary, Some(Message::LyricsReload)),
+        space().width(Fill),
+    ];
+    column![
+        title(format!("Lyrics for “{}”", d.song.title)),
+        row![search, go].spacing(10).align_y(Center),
+        container(body).height((app.window.height - 290.0).clamp(150.0, 460.0)),
+        others.spacing(10),
+    ]
+    .spacing(14)
+    .into()
+}
+
+// ── Your listening ────────────────────────────────────────────────────────────
+
+fn share<'a>(app: &App, what: &Shown, picture: Option<&image::Handle>) -> El<'a> {
+    let lines: Option<El<'a>> = match what {
+        Shown::Words(path, first, n) => {
+            let (path, first, n) = (path.clone(), *first, *n);
+            let to = |more: bool| Message::Share(Shown::Words(path.clone(), first, if more { n + 1 } else { n - 1 }));
+            let step = |glyph, says, on: bool, more| icon_button(glyph, 18.0, says, on.then(|| to(more)));
+            let said = quiet(crate::app::count(n, "line", "lines"), 13.0);
+            Some(container(row![step(icons::REMOVE, "One line less", n > 1, false), said, step(icons::ADD, "One line more", n < MOST_LINES, true)].spacing(8).align_y(Center)).center_x(Fill).into())
+        }
+        Shown::Listening => None,
+    };
+    let height = (app.window.height - if lines.is_some() { 240.0 } else { 190.0 }).clamp(150.0, 500.0);
+    let shown: El<'a> = match picture {
+        Some(h) => image(h.clone()).width(height * 0.8).height(height).border_radius(theme::small_radius()).into(),
+        None => container(quiet("Drawing…", 13.5)).center(height).into(),
+    };
+    column![title("Share as a picture"), container(shown).center_x(Fill)].push(lines).push(buttons(action("Save…", theme::primary, picture.map(|_| Message::SaveShared)))).spacing(16).into()
+}
+
 // ── Shortcuts ─────────────────────────────────────────────────────────────────
 
-fn shortcuts<'a>() -> El<'a> {
-    const LEFT: [(&str, &str); 14] = [
-        ("Space", "Play or pause"),
-        ("N / P", "Next / previous song"),
-        ("← / →", "Back / forward a few seconds"),
-        ("+ / −", "Louder / quieter"),
-        ("M", "Mute"),
-        ("S", "Shuffle"),
-        ("R", "Repeat"),
-        ("T", "Now playing"),
-        ("V", "Song or video"),
-        ("F11", "Full screen"),
-        ("K", "Lyrics"),
-        ("U", "Up next"),
-        ("B", "Visualiser"),
-        ("Ctrl + ,", "Settings"),
-    ];
-    const RIGHT: [(&str, &str); 14] = [
-        ("/ or Ctrl + F", "Search"),
-        ("Y", "Add music from YouTube"),
-        ("G", "Translate the lyrics"),
-        ("J", "Show how the lyrics are said"),
-        ("[ / ]", "Lyrics sooner / later"),
-        ("L", "Like the playing song"),
-        ("A", "Add to a playlist"),
-        ("C", "New playlist"),
-        ("E", "Edit details"),
-        ("Delete", "Delete the chosen songs"),
-        ("Ctrl + A", "Choose all songs"),
-        ("↑ / ↓, Enter", "Choose a song, play it"),
-        ("Alt + ← / →", "Page back / forward"),
-        ("F5", "Look for new songs"),
-    ];
-    let half = |keys: [(&'static str, &'static str); 14]| {
-        column(keys.map(|(k, what)| {
-            let key = container(text(k).size(12).font(icons::ui(Weight::Medium))).padding([3, 8]).style(theme::fill(theme::tint(0.1), 6.0));
-            row![container(key).width(110), text(what).size(13)].align_y(Center).into()
-        }))
-        .spacing(7)
-        .width(Length::Fill)
-        .align_x(Alignment::Start)
+fn shortcuts<'a>(app: &App, editor: &KeyEditor) -> El<'a> {
+    let line = |(id, _, what): (&'static str, &[&str], &'static str)| -> El<'a> {
+        let waits = editor.waiting == Some(id);
+        let key = keys::key_of(&app.cfg.shortcuts, id);
+        let own = app.cfg.shortcuts.contains_key(id);
+        let label = if waits { "Press a key…".into() } else { keys::shown(key) };
+        let color = if own { theme::accent() } else if key.is_empty() { theme::overlay0() } else { theme::text() };
+        let label = text(label).size(12).font(icons::ui(Weight::Medium));
+        let key = button(if waits { label } else { label.color(color) }).padding([3, 9]).style(theme::chip(waits)).on_press(Message::WaitForKey(id));
+        row![container(key).width(118), text(what).size(13).width(Fill)].align_y(Center).into()
     };
-    column![title("Keyboard shortcuts"), scrollable(row![half(LEFT), half(RIGHT)].spacing(20)).direction(thin()).style(theme::scrollbar)].spacing(16).into()
+    let half = |all: &[(&'static str, &[&str], &'static str)]| column(all.iter().map(|a| line(*a))).spacing(6).width(Length::Fill);
+    let (left, right) = keys::ACTIONS.split_at(keys::ACTIONS.len().div_ceil(2));
+    let note = if editor.note.is_empty() || app.cfg.shortcuts.is_empty() { "Click a key to choose another one.".to_string() } else { editor.note.clone() };
+    let foot = row![quiet(note, 13.0).width(Fill), action("Back to the usual keys", theme::secondary, (!app.cfg.shortcuts.is_empty()).then_some(Message::Set(Set::Revert(&[Part::Keys]))))].align_y(Center);
+    column![title("Keyboard shortcuts"), scrollable(row![half(left), half(right)].spacing(20)).direction(thin()).style(theme::scrollbar).height(Length::Shrink), foot].spacing(16).into()
 }

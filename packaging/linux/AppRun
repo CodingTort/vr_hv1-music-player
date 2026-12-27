@@ -1,0 +1,13 @@
+#!/bin/sh
+# Starts the player from the AppImage; `--terminal`: the terminal client.
+here=$(dirname "$(readlink -f "$0")")
+# Some desktops come without this one, which windows under X11 need. (Then
+# with the libxkbcommon it was built with: others can crash it.)
+if ! ldconfig -p 2>/dev/null | grep -q libxkbcommon-x11.so.0 && [ -e "$here/usr/lib/libxkbcommon-x11.so.0" ]; then
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$here/usr/lib"
+fi
+if [ "$1" = --terminal ]; then
+    shift
+    exec "$here/usr/bin/vrmusic-tui" "$@"
+fi
+exec "$here/usr/bin/lavanda" "$@"

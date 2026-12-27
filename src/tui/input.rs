@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
-use crate::app::{App, Group, Input, Items, Modal, Nav, Pane, PlaylistPrompt, Settings, TAG_FIELDS};
+use crate::app::{App, Group, Input, Items, Modal, Nav, Pane, PlaylistPrompt, TAG_FIELDS};
 use crate::lyrics::Want;
 
 pub fn on_key(app: &mut App, key: KeyEvent) {
@@ -36,8 +36,17 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('-') => app.volume_by(-crate::config::get().volume_step),
         KeyCode::Char('s') => app.toggle_shuffle(),
         KeyCode::Char('r') => app.toggle_repeat(),
+        KeyCode::Char('u') => app.enqueue(false),
+        KeyCode::Char('U') => app.enqueue(true),
+        KeyCode::Char('z') => app.turn_sleep(),
+        KeyCode::Char('M') => app.radio(),
+        KeyCode::Char('A') => app.open_releases(),
+        KeyCode::Char('W') => app.open_wanted(),
+        KeyCode::Char('H') => app.show_listening(crate::history::Period::Week),
+        KeyCode::Char('N') => app.toggle_unwanted(),
         KeyCode::Char('l') | KeyCode::Char('f') => app.toggle_like(),
         KeyCode::Char('k') => app.toggle_lyrics(),
+        KeyCode::Char('K') => app.open_other_lyrics(),
         KeyCode::Char('j') => app.toggle_extra(Want::Pronunciation),
         KeyCode::Char('g') => app.toggle_extra(Want::Translation),
         KeyCode::Char('G') => app.toggle_extra(if app.song_lang() == Some("zh") { Want::PinyinAbove } else { Want::Furigana }),
@@ -51,10 +60,10 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('O') => app.open_phone_dialog(),
         KeyCode::Char('y') => app.open_youtube(),
         KeyCode::Char('e') => app.open_tag_editor(),
-        KeyCode::Char(',') => app.modal = Some(Modal::Settings(Settings { cursor: 0 })),
+        KeyCode::Char(',') => app.open_settings(),
         KeyCode::F(5) => app.rescan(crate::app::Rescan::Manual),
         KeyCode::Char('/') => {
-            app.searching = true;
+            app.begin_search();
             app.pane = Pane::List;
             app.now_view = false;
         }
@@ -69,6 +78,8 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('d') | KeyCode::Delete => {
             if app.current_playlist().is_some() {
                 app.remove_from_playlist();
+            } else {
+                app.remove_from_queue();
             }
         }
         KeyCode::Char('X') => match app.selected_track() {
@@ -100,7 +111,7 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
         },
         KeyCode::Char('i') => {
             let default = format!("{}/", crate::config::get().music_dir.trim_end_matches('/'));
-            app.prompt("Import playlist", "Path of a playlist CSV (missing songs are downloaded):", &default, PlaylistPrompt::Import);
+            app.prompt("Import playlist", "Path of a playlist file from here, Spotify, Apple Music, YouTube Music…:", &default, PlaylistPrompt::Import);
         }
         KeyCode::Char('b') => match target_playlist(app) {
             Some(name) => app.export_playlist_to_bot(&name),
@@ -117,6 +128,8 @@ pub fn on_key(app: &mut App, key: KeyEvent) {
             }
         }
         KeyCode::Char('S') => sync_selected_line(app),
+        KeyCode::Up if shift => app.move_selected(-1),
+        KeyCode::Down if shift => app.move_selected(1),
         KeyCode::Up => move_in_pane(app, -1),
         KeyCode::Down => move_in_pane(app, 1),
         KeyCode::PageUp => move_in_pane(app, -10),
@@ -222,6 +235,23 @@ fn sync_selected_line(app: &mut App) {
     }
 }
 
+/// Pasted text goes where one types, and nowhere else.
+pub fn on_paste(app: &mut App, text: &str) {
+    // (Terminals paste new lines as the return key.)
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    match &mut app.modal {
+        Some(Modal::Lyrics(_)) if text.trim().lines().count() > 1 => return app.paste_lyrics(&text),
+        Some(Modal::Lyrics(d)) => d.typing = true,
+        Some(Modal::YouTube(d)) => d.typing = true,
+        Some(Modal::Prompt(_) | Modal::Tags(_)) => {}
+        None if app.searching => {}
+        _ => return,
+    }
+    for c in text.trim().chars() {
+        on_key(app, KeyEvent::new(KeyCode::Char(if c.is_control() { ' ' } else { c }), KeyModifiers::NONE));
+    }
+}
+
 fn edit_input(input: &mut Input, key: KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
@@ -269,6 +299,15 @@ fn modal_key(app: &mut App, key: KeyEvent) {
             } else if key.code == KeyCode::Char('o') && matches!(app.modal, Some(Modal::Phone)) {
                 app.modal = None;
                 app.toggle_output();
+            }
+        }
+        Modal::Listening(period, _) => {
+            let all = crate::history::Period::ALL.map(|(p, _)| p);
+            let at = all.iter().position(|p| p == period).unwrap_or(0);
+            match key.code {
+                KeyCode::Left => app.show_listening(all[at.saturating_sub(1)]),
+                KeyCode::Right | KeyCode::Tab => app.show_listening(all[(at + 1).min(all.len() - 1)]),
+                _ => app.modal = None,
             }
         }
         Modal::Prompt(p) => match key.code {
@@ -320,6 +359,14 @@ fn modal_key(app: &mut App, key: KeyEvent) {
                 _ => {}
             }
         }
+        Modal::Releases(l) => match key.code {
+            KeyCode::Up => l.cursor = l.cursor.saturating_sub(1),
+            KeyCode::Down => l.cursor = (l.cursor + 1).min(l.all.len().saturating_sub(1)),
+            KeyCode::PageUp => l.cursor = l.cursor.saturating_sub(15),
+            KeyCode::PageDown => l.cursor = (l.cursor + 15).min(l.all.len().saturating_sub(1)),
+            KeyCode::Enter => app.open_release(),
+            _ => app.modal = None,
+        },
         Modal::YouTube(d) => {
             if d.typing {
                 match key.code {
@@ -344,11 +391,31 @@ fn modal_key(app: &mut App, key: KeyEvent) {
                     }
                     KeyCode::Char('/') | KeyCode::Tab => d.typing = true,
                     KeyCode::Enter => app.youtube_download(),
+                    KeyCode::Char('p') | KeyCode::Char(' ') => app.youtube_play(),
                     KeyCode::Char('A') => app.youtube_download_all(),
+                    KeyCode::Char('x') | KeyCode::Delete => app.forget_wanted(),
                     _ => {}
                 }
             }
         }
+        Modal::Lyrics(d) if d.typing => match key.code {
+            KeyCode::Esc => app.modal = None,
+            KeyCode::Enter => app.search_lyrics(),
+            KeyCode::Down | KeyCode::Tab if !d.found.is_empty() => d.typing = false,
+            _ => {
+                edit_input(&mut d.input, key);
+            }
+        },
+        Modal::Lyrics(d) => match key.code {
+            KeyCode::Esc => app.modal = None,
+            KeyCode::Up if d.cursor == 0 => d.typing = true,
+            KeyCode::Up => d.cursor -= 1,
+            KeyCode::Down => d.cursor = (d.cursor + 1).min(d.found.len().saturating_sub(1)),
+            KeyCode::Char('/') | KeyCode::Tab => d.typing = true,
+            KeyCode::Enter => app.choose_lyrics(),
+            KeyCode::Char('r') => app.usual_lyrics(),
+            _ => {}
+        },
         Modal::Tags(ed) => match key.code {
             KeyCode::Esc => app.modal = None,
             KeyCode::Enter => app.save_tags(),
@@ -375,7 +442,18 @@ fn modal_key(app: &mut App, key: KeyEvent) {
                         PlaylistPrompt::BotDir,
                     );
                 }
+                KeyCode::Enter | KeyCode::Char(' ') if row == 18 => {
+                    let current = crate::config::get().discord_app.clone();
+                    app.modal = None;
+                    app.prompt(
+                        "Discord Application ID",
+                        "Make an application at discord.com/developers, named as friends should read it, and copy its Application ID here:",
+                        &current,
+                        PlaylistPrompt::DiscordApp,
+                    );
+                }
                 KeyCode::Enter | KeyCode::Char(' ') if row == 6 => app.bring_back_deleted(),
+                KeyCode::Enter | KeyCode::Char(' ') if row == 20 => app.show_twice(),
                 KeyCode::Char('r') => app.revert_setting(row),
                 KeyCode::Left => app.change_setting(row, -1),
                 KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => app.change_setting(row, 1),
@@ -412,6 +490,8 @@ pub fn on_mouse(app: &mut App, m: MouseEvent) {
                         dlg.cursor = (dlg.cursor as isize + d.signum()).clamp(0, dlg.results.len() as isize - 1) as usize;
                         app.youtube_preview();
                     }
+                    Modal::Releases(l) => l.cursor = (l.cursor as isize + d.signum()).clamp(0, l.all.len().max(1) as isize - 1) as usize,
+                    Modal::Lyrics(l) => l.cursor = (l.cursor as isize + d.signum()).clamp(0, l.found.len().max(1) as isize - 1) as usize,
                     Modal::AddToPlaylist { cursor, .. } => {
                         let n = app_playlists_len(&app.nav) + 1;
                         *cursor = (*cursor as isize + d.signum()).clamp(0, n as isize - 1) as usize;
@@ -502,6 +582,18 @@ fn modal_click(app: &mut App, x: u16, y: u16, double: bool) {
                 app.youtube_download();
             } else {
                 app.youtube_preview();
+            }
+        }
+        Some(Modal::Lyrics(d)) if row < d.found.len() => {
+            (d.typing, d.cursor) = (false, row);
+            if double {
+                app.choose_lyrics();
+            }
+        }
+        Some(Modal::Releases(l)) if row < l.all.len() => {
+            l.cursor = row;
+            if double {
+                app.open_release();
             }
         }
         Some(Modal::AddToPlaylist { path, cursor }) => {

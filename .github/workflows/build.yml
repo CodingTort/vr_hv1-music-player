@@ -1,0 +1,100 @@
+# Tests the player on Linux, Windows and macOS, and builds the files people
+# download. They are under "Artifacts" on the run's page.
+name: Build
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.os }}
+    # An older system: what is built on it runs on newer ones too.
+    container: ubuntu:20.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: apt-get update && apt-get install -y curl git gcc make pkg-config libasound2-dev ffmpeg libxkbcommon-x11-0 file
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: target/release/lavanda --version && target/release/vrmusic-tui --version
+      - name: Packages
+        run: |
+          mkdir -p tools libs && cd tools
+          case ${{ matrix.arch }} in x86_64) nfpm=x86_64 ;; aarch64) nfpm=arm64 ;; esac
+          curl -sSfL https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_$nfpm.tar.gz | tar xz nfpm
+          curl -sSfL -o a https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${{ matrix.arch }}.AppImage
+          curl -sSfL -o runtime https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-${{ matrix.arch }}
+          chmod +x a && ./a --appimage-extract > /dev/null && ln -s squashfs-root/AppRun appimagetool
+          cd .. && cp -L /usr/lib/*-linux-gnu/{libxkbcommon.so.0,libxkbcommon-x11.so.0,libxcb-xkb.so.1} libs/
+          PATH=$PWD/tools:$PATH FALLBACK_LIBS=$PWD/libs RUNTIME=$PWD/tools/runtime packaging/linux/package.sh target/release dist ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v7
+        with: { name: "linux-${{ matrix.arch }}", path: dist/* }
+
+  windows:
+    runs-on: windows-latest
+    env:
+      # No extra "Visual C++" package needed.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: target/release/lavanda.exe --version && target/release/vrmusic-tui.exe --version
+        shell: bash
+      - uses: actions/upload-artifact@v7
+        with: { name: windows-programs, path: target/release/*.exe }
+
+  windows-packages:
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: windows-programs, path: programs }
+      - run: sudo apt-get update && sudo apt-get install -y nsis
+      - run: packaging/windows/package.sh programs dist
+      - uses: actions/upload-artifact@v7
+        with: { name: windows, path: dist/* }
+
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      # One program for both kinds of Macs.
+      - run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do cargo build --release --locked --target $target; done
+          mkdir -p both
+          for program in lavanda vrmusic-tui; do
+            lipo -create -output both/$program target/{aarch64,x86_64}-apple-darwin/release/$program
+            both/$program --version
+          done
+          packaging/macos/package.sh both dist
+      - uses: actions/upload-artifact@v7
+        with: { name: macos, path: dist/* }

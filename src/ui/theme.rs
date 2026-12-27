@@ -76,7 +76,20 @@ impl Palette {
     }
 
     fn from_preset(name: &str) -> Self {
+        if name == OWN {
+            return Self::own(own_colors());
+        }
         Self::preset_as_made(name).legible()
+    }
+
+    /// A whole theme from its background, panels, text and accent.
+    fn own([base, mantle, text, accent]: [Color; 4]) -> Self {
+        // Text that can't be read on the panels gets lighter or darker.
+        let end = if luminance(mantle) > 0.5 { Color::BLACK } else { Color::WHITE };
+        let text = (0..=10).map(|i| lerp_color(text, end, i as f32 * 0.1)).find(|c| contrast(*c, mantle) >= 7.0).unwrap_or(end);
+        let (green, red) = if luminance(mantle) > 0.5 { (hex(0x15, 0x80, 0x3d), hex(0xdc, 0x26, 0x26)) } else { (hex(0x4a, 0xde, 0x80), hex(0xff, 0x5c, 0x5c)) };
+        let mix = |t| lerp_color(mantle, text, t);
+        Palette { base, mantle, surface0: mix(0.1), overlay0: mix(0.45), text, subtext: mix(0.7), accent, green, red }.legible()
     }
 
     fn preset_as_made(name: &str) -> Self {
@@ -199,6 +212,49 @@ fn palette_mutex() -> &'static Mutex<Palette> {
 pub fn set_manual_preset(name: &str) {
     let p = Palette::from_preset(name);
     *palette_mutex().lock().unwrap() = p;
+}
+
+/// The name of the theme made by the listener.
+pub const OWN: &str = "own";
+
+/// The own theme's background, panels, text and accent. What isn't a colour
+/// is as in the standard theme.
+fn own_colors() -> [Color; 4] {
+    let c = crate::config::get();
+    let p = Palette::from_preset("midnight");
+    let color = |s: &str, usual| parse_color_str(s).unwrap_or(usual);
+    [color(&c.own_base, p.base), color(&c.own_panels, p.mantle), color(&c.own_text, p.text), color(&c.own_accent, p.accent)]
+}
+
+/// The same four of the theme in use, to start from.
+pub fn colors_now() -> [String; 4] {
+    [base(), mantle(), text(), accent()].map(to_hex)
+}
+
+pub fn to_hex(c: Color) -> String {
+    let [r, g, b, _] = c.into_rgba8();
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Hue (0 to 360), saturation and brightness (0 to 1), and back.
+pub fn to_hsv(c: Color) -> [f32; 3] {
+    let (max, min) = (c.r.max(c.g).max(c.b), c.r.min(c.g).min(c.b));
+    let d = max - min;
+    let hue = match () {
+        _ if d == 0.0 => 0.0,
+        _ if max == c.r => ((c.g - c.b) / d).rem_euclid(6.0),
+        _ if max == c.g => (c.b - c.r) / d + 2.0,
+        _ => (c.r - c.g) / d + 4.0,
+    };
+    [hue * 60.0, if max == 0.0 { 0.0 } else { d / max }, max]
+}
+
+pub fn from_hsv([h, s, v]: [f32; 3]) -> Color {
+    let part = |n: f32| {
+        let k = (n + h / 60.0).rem_euclid(6.0);
+        v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
+    };
+    Color::from_rgb(part(5.0), part(3.0), part(1.0))
 }
 
 pub const AVAILABLE_PRESETS: &[&str] = &[
@@ -491,8 +547,9 @@ pub fn panel(glass: bool) -> impl Fn(&iced::Theme) -> container::Style {
     }
 }
 
-pub fn fill(color: Color, radius: f32) -> impl Fn(&iced::Theme) -> container::Style {
-    move |_| container::Style { background: Some(color.into()), border: rounded(radius), ..Default::default() }
+pub fn fill(color: Color, radius: impl Into<iced::border::Radius>) -> impl Fn(&iced::Theme) -> container::Style {
+    let border = Border { radius: radius.into(), ..Default::default() };
+    move |_| container::Style { background: Some(color.into()), border, ..Default::default() }
 }
 
 /// Dialogs and menus, above everything else.
@@ -651,6 +708,10 @@ pub fn menu(_: &iced::Theme) -> iced::overlay::menu::Style {
     }
 }
 
+pub fn progress(_: &iced::Theme) -> iced::widget::progress_bar::Style {
+    iced::widget::progress_bar::Style { background: tint(0.12).into(), bar: accent().into(), border: iced::border::rounded(3.0) }
+}
+
 pub fn slider(_: &iced::Theme, status: iced::widget::slider::Status) -> iced::widget::slider::Style {
     use iced::widget::slider::{Handle, HandleShape, Rail, Status, Style};
     let active = !matches!(status, Status::Active);
@@ -667,6 +728,37 @@ pub fn slider(_: &iced::Theme, status: iced::widget::slider::Status) -> iced::wi
             border_color: Color::TRANSPARENT,
         },
     }
+}
+
+/// The song's place in the rainbow: a colour for each bar of the visualiser.
+pub fn rainbow(at: f32) -> Color {
+    if is_light() { from_hsv([at * 330.0, 0.85, 0.75]) } else { from_hsv([at * 330.0, 0.55, 1.0]) }
+}
+
+/// Only the handle: what is behind the slider shows its colours.
+pub fn bare_slider(t: &iced::Theme, status: iced::widget::slider::Status) -> iced::widget::slider::Style {
+    use iced::widget::slider::{Handle, HandleShape, Rail, Style};
+    let style = slider(t, status);
+    let clear = Color::TRANSPARENT;
+    Style {
+        rail: Rail { backgrounds: (clear.into(), clear.into()), ..style.rail },
+        handle: Handle { shape: HandleShape::Circle { radius: 8.0 }, background: Color::WHITE.into(), border_width: 2.0, border_color: Color::BLACK },
+    }
+}
+
+/// From the left to the right.
+pub fn across(colors: &[Color], radius: f32) -> impl Fn(&iced::Theme) -> container::Style {
+    let mut g = iced::gradient::Linear::new(iced::Degrees(90.0));
+    for (i, c) in colors.iter().enumerate() {
+        g = g.add_stop(i as f32 / (colors.len() - 1).max(1) as f32, *c);
+    }
+    move |_| container::Style { background: Some(g.into()), border: rounded(radius), ..Default::default() }
+}
+
+/// A slider that starts in the middle.
+pub fn vertical_slider(t: &iced::Theme, status: iced::widget::slider::Status) -> iced::widget::slider::Style {
+    let style = slider(t, status);
+    iced::widget::slider::Style { rail: iced::widget::slider::Rail { backgrounds: (tint(0.18).into(), tint(0.18).into()), ..style.rail }, handle: iced::widget::slider::Handle { background: accent().into(), ..style.handle } }
 }
 
 pub fn toggler(_: &iced::Theme, status: iced::widget::toggler::Status) -> iced::widget::toggler::Style {

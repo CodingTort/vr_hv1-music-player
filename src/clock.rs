@@ -23,12 +23,14 @@ struct Inner {
     /// From being handed over to being heard: the device's queue, the way to
     /// a Bluetooth headset.
     delay: Duration,
+    /// Seconds of the song per second.
+    speed: f64,
 }
 
 impl Inner {
     fn handed_over(&self, now: Instant) -> Duration {
         if self.playing {
-            self.base + now.saturating_duration_since(self.at).min(MAX_CARRY)
+            self.base + now.saturating_duration_since(self.at).min(MAX_CARRY).mul_f64(self.speed)
         } else {
             self.base
         }
@@ -47,6 +49,7 @@ impl Default for Clock {
             epoch: 0,
             from: Duration::ZERO,
             delay: Duration::ZERO,
+            speed: 1.0,
         }))
     }
 }
@@ -58,7 +61,7 @@ impl Clock {
 
     /// The position being heard.
     pub fn position(&self) -> Duration {
-        self.with(|c| c.handed_over(Instant::now()).saturating_sub(c.delay).max(c.from))
+        self.with(|c| c.handed_over(Instant::now()).saturating_sub(c.delay.mul_f64(c.speed)).max(c.from))
     }
 
     pub fn delay(&self) -> Duration {
@@ -67,6 +70,10 @@ impl Clock {
 
     pub fn set_delay(&self, delay: Duration) {
         self.with(|c| c.delay = delay);
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        self.with(|c| c.speed = speed as f64);
     }
 
     /// The file's own length; zero while unknown.
@@ -89,6 +96,12 @@ impl Clock {
             c.playing = true;
             c.duration = Duration::ZERO;
         });
+    }
+
+    /// The next song has begun by itself; its epoch.
+    pub fn advance(&self) -> u64 {
+        self.jump(Duration::ZERO);
+        self.epoch()
     }
 
     pub fn jump(&self, to: Duration) {

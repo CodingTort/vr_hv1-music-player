@@ -22,7 +22,7 @@ use iced::advanced::{Clipboard, Shell};
 use iced::font::Weight;
 use iced::{alignment, mouse, window, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size};
 
-use crate::app::Message;
+use crate::app::{Menu, Message};
 use crate::clock::Clock;
 use crate::lyrics::{LyricLine, Ruby};
 use crate::ui::{icons, theme};
@@ -85,15 +85,23 @@ pub struct LyricsView<'a> {
     size: f32,
     color: Color,
     centered: bool,
+    weight: Weight,
+    /// Lines jump to their place instead of gliding there.
+    still: bool,
 }
 
 impl<'a> LyricsView<'a> {
     pub fn new(lines: &'a [LyricLine], synced: bool, clock: Arc<Clock>, offset: f32, lang: Option<&'static str>) -> Self {
-        LyricsView { lines, synced, clock, offset, lang, ruby: None, below: [None, None], size: 22.0, color: theme::text(), centered: false }
+        LyricsView { lines, synced, clock, offset, lang, ruby: None, below: [None, None], size: 22.0, color: theme::text(), centered: false, weight: Weight::Bold, still: false }
     }
 
-    pub fn look(mut self, size: f32, color: Color, centered: bool) -> Self {
-        (self.size, self.color, self.centered) = (size, color, centered);
+    pub fn look(mut self, size: f32, color: Color, centered: bool, weight: Weight) -> Self {
+        (self.size, self.color, self.centered, self.weight) = (size, color, centered, weight);
+        self
+    }
+
+    pub fn still(mut self, still: bool) -> Self {
+        self.still = still;
         self
     }
 
@@ -234,7 +242,7 @@ where
 
         let bounds = Size::new((size.width - 2.0 * PADDING).max(1.0), f32::INFINITY);
         let align_x = self.align();
-        let font = icons::cjk(self.lang.unwrap_or(""), Weight::Bold);
+        let font = icons::lyrics(self.lang.unwrap_or(""), self.weight);
         state.lines.resize_with(self.lines.len(), Default::default);
         state.glow.resize(self.lines.len(), 0.0);
         state.tops.clear();
@@ -335,10 +343,11 @@ where
                     state.scroll = state.target;
                 }
 
-                let mut moving = ease(&mut state.scroll, state.target, GLIDE, dt, 0.5);
+                let at_once = if self.still { 1000.0 } else { 1.0 };
+                let mut moving = ease(&mut state.scroll, state.target, GLIDE * at_once, dt, 0.5);
                 for (i, glow) in state.glow.iter_mut().enumerate() {
                     let want = if state.active.as_ref().is_some_and(|r| r.contains(&i)) { 1.0 } else { 0.0 };
-                    moving |= ease(glow, want, GLOW, dt, 0.01);
+                    moving |= ease(glow, want, GLOW * at_once, dt, 0.01);
                 }
                 state.hovered = self.line_under(state, bounds, cursor);
 
@@ -378,11 +387,9 @@ where
             }
             Event::Mouse(mouse::Event::ButtonPressed(button @ (mouse::Button::Left | mouse::Button::Right))) => {
                 let Some(i) = self.line_under(state, bounds, cursor) else { return };
-                let time = self.lines[i].time;
                 shell.publish(match button {
-                    mouse::Button::Left => Message::Seek(shift(time, self.offset)),
-                    // "This line is being sung now."
-                    _ => Message::LyricsSyncLine(time),
+                    mouse::Button::Left => Message::Seek(shift(self.lines[i].time, self.offset)),
+                    _ => Message::OpenMenu(Menu::Words { line: i, heard: self.clock.position() }),
                 });
                 state.hold_until = None;
                 shell.capture_event();

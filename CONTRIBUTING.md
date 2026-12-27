@@ -7,14 +7,14 @@ Thanks for helping out! Bug reports, ideas and pull requests are all welcome.
 Open an issue and include:
 
 - what you did, what you expected, and what happened instead
-- your distribution, desktop or compositor, and the output of `lavanda --version`
+- your system (on Linux also the desktop or compositor), and the output of `lavanda --version`
 - for lyrics problems: the song's title and artist as shown in the app, and whether a `.lrc` file is next to it
 
 Please don't paste song lyrics into issues. The title and artist are enough to reproduce a lookup.
 
 ## Development setup
 
-Install the [build requirements](README.md#to-build), then:
+Install the [build requirements](README.md#building-it-yourself), then:
 
 ```bash
 make            # release build of both programs
@@ -38,7 +38,8 @@ desktop app's modules with `#[path]`, so a change there is compiled into both pr
 
 ## Code layout
 
-See [Project layout](README.md#project-layout) in the README. In short: `lyrics.rs` holds lyric lookup
-and Japanese text handling, `lang.rs` the other languages and translation, `ui/widgets/lyrics.rs` is the lyrics widget, `youtube.rs` drives yt-dlp,
-and `app.rs` ties the application together. The terminal client lives in `src/tui/`; its phone player
-is `phone.rs` (server) and `phone.html` (page).
+See [Project layout](README.md#building-it-yourself) in the README. In short: `lyrics.rs` holds lyric lookup,
+`japanese.rs` and `lang.rs` readings, languages and translation, `ui/widgets/lyrics.rs` is the lyrics widget, `youtube.rs` drives yt-dlp,
+`system.rs` holds what differs between Linux, Windows and macOS, and `app.rs` ties the application together. The terminal
+client lives in `src/tui/`, and the app for phones in `src/phone/`: `mod.rs` and `shelf.rs` (server), `app.html`, `app.css`
+and `app.js` (page).

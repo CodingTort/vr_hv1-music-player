@@ -12,33 +12,45 @@ use std::time::{Duration, Instant};
 use iced::futures::{SinkExt, Stream};
 use iced::widget::image::Handle;
 use iced::{keyboard, window, Point, Size, Subscription, Task, Theme};
-use mpris_server::{LoopStatus, PlaybackStatus};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 pub use crate::audio::mpris::APP_NAME;
 use crate::audio::spectrum::Live;
-use crate::audio::{mpris, AudioCommand, AudioEvent, AudioPlayer, MprisCommand, MprisUpdate, PlaybackState};
+use crate::audio::mpris::{LoopStatus, PlaybackStatus};
+use crate::audio::{mpris, AudioCommand, AudioEvent, AudioPlayer, MprisCommand, MprisUpdate, PlaybackState, Tuning};
 use crate::catalog::{self, Kind};
 use crate::clock::Clock;
 use crate::config::{self, Config};
 use crate::defaults::Part;
+use crate::history::{Figures, Listening, Period};
 use crate::library::models::{same_name, Song, Track};
-use crate::library::{load_cover, scan_folder};
-use crate::lyrics::{self, Book, Query, Want};
+use crate::library::{has_changed, load_cover, scan_folder};
+use crate::lyrics::{self, Book, Lyrics, Query, Want};
+use crate::mixes::Mix;
 use crate::persist::{self, TableColumn};
+use crate::phone;
 use crate::pictures::{self, Picture};
+use crate::playlist_io;
+use crate::queue::{is_unwanted, is_unwanted_artist, Queue, SLEEPY};
+use crate::releases::{self, Release};
+use crate::search;
+use crate::stream;
 use crate::ui::glide::{Arrangement, Glide};
+use crate::ui::views::mini;
+use crate::ui::views::share::{self, Share};
 use crate::ui::views::sidebar::ICONS_WIDTH;
-use crate::ui::{icons, theme};
+use crate::ui::widgets::Mark;
+use crate::ui::{icons, keys, theme};
+use crate::update::{self, Newer};
 use crate::video::{self, Pixels, Screen, Source};
 use crate::youtube::{Resolved, YtResult};
 
 /// The app icon: Tux by Larry Ewing (made with The GIMP).
-const TUX_PNG: &[u8] = include_bytes!("../assets/tux.png");
+pub const TUX_PNG: &[u8] = include_bytes!("../assets/tux.png");
 
 // ── Songs ─────────────────────────────────────────────────────────────────────
 
-pub type SongRef = Arc<Song>;
+pub use crate::queue::{Repeat, Sleep, SongRef};
 
 /// An artist, album or genre.
 #[derive(Debug, Clone)]
@@ -54,17 +66,19 @@ pub struct Group {
 
 // ── Where you are ─────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Section {
     Look,
     Layout,
+    Sound,
     Lyrics,
     Video,
     Library,
+    Phone,
     Bot,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Page {
     Home,
     Songs,
@@ -77,7 +91,17 @@ pub enum Page {
     Liked,
     Recent,
     MostPlayed,
+    /// Songs that are there more than once.
+    Twice,
+    /// How much, what and when.
+    Listening,
+    /// One that makes itself, by its name.
+    Mix(String),
     Playlist(String),
+    /// Everything an artist brought out.
+    Releases(String),
+    /// One of those, or a new one.
+    Release(Box<Release>),
     Search,
     Settings(Section),
 }
@@ -85,7 +109,7 @@ pub enum Page {
 impl Page {
     /// Pages that are a list of songs.
     pub fn is_list(&self) -> bool {
-        !matches!(self, Page::Home | Page::Artists | Page::Albums | Page::Genres | Page::Settings(_))
+        !matches!(self, Page::Home | Page::Artists | Page::Albums | Page::Genres | Page::Listening | Page::Releases(_) | Page::Release(_) | Page::Settings(_))
     }
 
     /// What this page's order is remembered under.
@@ -101,6 +125,17 @@ impl Page {
             _ => None,
         }
     }
+
+    /// What a picture chosen for it is kept under.
+    pub fn pictured(&self) -> Option<String> {
+        match self {
+            Page::Playlist(n) => Some(pictures::of_playlist(n)),
+            Page::Artist(n) => Some(format!("artist/{}", n.to_lowercase())),
+            Page::Album(n) => Some(format!("album/{}", n.to_lowercase())),
+            Page::Genre(n) => Some(format!("genre/{}", n.to_lowercase())),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,20 +144,46 @@ pub enum Panel {
     Queue,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Field {
-    All,
-    Title,
-    Artist,
-    Album,
-    Genre,
+pub use crate::search::Field;
+
+/// The programs that YouTube needs (`tools.rs`).
+#[derive(Default)]
+pub struct Tools {
+    pub missing: Vec<&'static str>,
+    pub getting: bool,
+    pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Repeat {
-    Off,
-    All,
-    One,
+/// What YouTube has for the words in the search box.
+#[derive(Default)]
+pub struct Found {
+    pub query: String,
+    pub songs: Vec<SongRef>,
+    pub searching: bool,
+    pub error: Option<String>,
+}
+
+/// What an artist brought out.
+#[derive(Default)]
+pub struct Releases {
+    pub of: String,
+    /// With whether the library has it.
+    pub all: Vec<(Release, bool)>,
+    /// Only the albums, or only the others.
+    pub albums: Option<bool>,
+    pub asking: bool,
+    pub error: Option<String>,
+}
+
+/// The songs of the release that is open.
+#[derive(Default)]
+pub struct Opened {
+    pub id: u64,
+    pub songs: Vec<SongRef>,
+    pub asking: bool,
+    /// To be played as soon as they are found.
+    play: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,15 +192,136 @@ pub enum Drag {
     Panel,
 }
 
-/// A menu at the pointer.
+/// Something that is being dragged to another place.
 #[derive(Debug, Clone)]
+pub struct Lifted {
+    pub what: What,
+    pub over: Option<Spot>,
+}
+
+#[derive(Debug, Clone)]
+pub enum What {
+    /// Songs, and where the one is that was picked up.
+    Songs(Vec<PathBuf>, Spot),
+    Playlist(String),
+}
+
+/// A place where it can be dropped.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Spot {
+    Playlist(String),
+    Liked,
+    /// A row of the shown list.
+    Row(usize),
+    Queue(usize),
+}
+
+/// A menu at the pointer.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Menu {
     Songs(Vec<PathBuf>),
     Group(Page),
+    Mix(String),
     Playlist(String),
     Playlists,
     Columns,
     Quality,
+    /// The sound output, the equaliser and the sleep timer.
+    Sound,
+    /// Three sliders that make a colour.
+    Color(ColorOf),
+    /// A line of the lyrics, and where the song was then.
+    Words { line: usize, heard: Duration },
+}
+
+/// A colour in the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorOf {
+    /// Of the listener's own theme.
+    Base,
+    Panels,
+    Text,
+    Accent,
+    Background,
+    GradientFrom,
+    GradientTo,
+    Lyrics,
+}
+
+impl ColorOf {
+    fn field(self, c: &mut Config) -> &mut String {
+        match self {
+            ColorOf::Base => &mut c.own_base,
+            ColorOf::Panels => &mut c.own_panels,
+            ColorOf::Text => &mut c.own_text,
+            ColorOf::Accent => &mut c.accent,
+            ColorOf::Background => &mut c.background_color,
+            ColorOf::GradientFrom => &mut c.background_gradient_from,
+            ColorOf::GradientTo => &mut c.background_gradient_to,
+            ColorOf::Lyrics => &mut c.lyrics_color,
+        }
+    }
+
+    pub fn text(self, c: &Config) -> String {
+        self.field(&mut c.clone()).clone()
+    }
+
+    /// The colour in use where none was chosen.
+    pub fn color(self, c: &Config) -> iced::Color {
+        theme::parse_color_str(&self.text(c)).unwrap_or_else(|| match self {
+            ColorOf::Base | ColorOf::Background | ColorOf::GradientFrom => theme::base(),
+            ColorOf::Panels | ColorOf::GradientTo => theme::mantle(),
+            ColorOf::Text | ColorOf::Lyrics => theme::text(),
+            ColorOf::Accent => theme::accent(),
+        })
+    }
+}
+
+/// Things of which the listener chooses which are there, and in what order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Home,
+    Sidebar,
+    Buttons,
+}
+
+impl Row {
+    fn field(self, c: &mut Config) -> &mut Vec<String> {
+        match self {
+            Row::Home => &mut c.home_sections,
+            Row::Sidebar => &mut c.sidebar_items,
+            Row::Buttons => &mut c.bar_buttons,
+        }
+    }
+
+    /// Those that are shown, and the rest.
+    pub fn of(self, c: &Config) -> (Vec<String>, Vec<String>) {
+        let all: &[&str] = match self {
+            Row::Home => &config::HOME_SECTIONS,
+            Row::Sidebar => &config::SIDEBAR_ITEMS,
+            Row::Buttons => &config::BAR_BUTTONS,
+        };
+        let shown: Vec<String> = self.field(&mut c.clone()).iter().filter(|s| all.contains(&s.as_str())).cloned().collect();
+        let rest = all.iter().map(|s| s.to_string()).filter(|s| !shown.contains(s)).collect();
+        (shown, rest)
+    }
+}
+
+/// The small window.
+pub struct Mini {
+    /// The size of the usual one.
+    usual: Size,
+    maximized: bool,
+    /// On the way back, until the window is large enough.
+    leaving: bool,
+}
+
+/// The list of shortcuts, while one is being changed.
+#[derive(Debug, Clone, Default)]
+pub struct KeyEditor {
+    /// The action that gets the next key pressed.
+    pub waiting: Option<&'static str>,
+    pub note: String,
 }
 
 #[derive(Debug, Clone)]
@@ -150,7 +332,22 @@ pub enum Dialog {
     Delete(Vec<PathBuf>),
     /// Deletes an album or genre.
     DeleteGroup(Page),
-    Shortcuts,
+    Shortcuts(KeyEditor),
+    ForgetHistory,
+    Lyrics(OtherLyrics),
+    /// Something as a picture, once it is drawn: to look at, and as a file.
+    Share(Shown, Option<(Handle, Arc<Vec<u8>>)>),
+}
+
+/// The dialog to choose the playing song's lyrics.
+#[derive(Debug, Clone)]
+pub struct OtherLyrics {
+    pub song: SongRef,
+    pub query: String,
+    /// What was searched for last.
+    asked: String,
+    /// `None` while they are looked for.
+    pub found: Option<Result<Vec<lyrics::Offer>, String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +357,14 @@ pub enum PlaylistDialog {
     Rename { old: String, name: String },
     Delete { name: String },
     Add { songs: Vec<PathBuf> },
+}
+
+/// What is on a picture to share.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shown {
+    Listening,
+    /// Lines of a song's lyrics: the first, and how many.
+    Words(PathBuf, usize, usize),
 }
 
 /// The dialog that adds music from YouTube.
@@ -176,8 +381,6 @@ pub struct YtSearch {
     pub status: Option<String>,
     /// Index of the result currently downloading.
     pub downloading: Option<usize>,
-    /// yt-dlp missing/unusable, shown before any search is attempted.
-    pub preflight_error: Option<String>,
     /// Result thumbnails by video id, as they arrive.
     pub thumbs: HashMap<String, Handle>,
     /// Results downloaded since the dialog opened.
@@ -223,15 +426,24 @@ pub struct TagEditor {
     pub whole_album: bool,
 }
 
+/// What to do with a song that a playlist is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deed {
+    Play,
+    Keep,
+    Forget,
+}
+
 /// A playlist import that downloads the songs it is missing.
 struct ImportJob {
     name: String,
-    rows: Vec<crate::playlist_io::Row>,
     /// Links of the songs still to download.
     pending: VecDeque<String>,
     total: usize,
     done: usize,
     failed: usize,
+    /// Why none of them can be had.
+    why: String,
 }
 
 /// The playing song's video.
@@ -265,27 +477,42 @@ pub enum Set {
     Radius(f32),
     Glass(bool),
     Background(String),
-    BackgroundColor(String),
-    GradientFrom(String),
-    GradientTo(String),
+    Color(ColorOf, String),
+    /// The same from the sliders: hue, saturation and brightness.
+    Hsv(ColorOf, [f32; 3]),
     GradientAngle(f32),
     BackgroundImage(String),
+    Dim(f32),
+    BackgroundMoves(bool),
+    /// All the settings of a ready-made look, or of one that was sent.
+    Look(Box<Config>),
     Sidebar(String),
     PlayerTop(bool),
     PanelLeft(bool),
     EdgeProgress(bool),
     Visualizer(bool),
     VisualizerInBar(bool),
-    Mirrored(bool),
+    SpectrumStyle(String),
+    SpectrumColors(String),
+    CoverShape(String),
     CoverSize(f32),
+    Animations(bool),
+    StartPage(String),
     CleanTitles(bool),
-    HomeSection(String, bool),
-    HomeUp(String),
+    ClickPlays(bool),
+    CardSize(f32),
+    Greeting(String),
+    Mixes(bool),
+    Discover(bool),
+    Shown(Row, String, bool),
+    MoveUp(Row, String),
+    LyricsFont(String),
+    LyricsWeight(String),
     Notifications(bool),
     LookUp(bool),
     LyricsOnline(bool),
     LyricsSize(f32),
-    LyricsCentered(bool),
+    LyricsAlign(String),
     Extra(Want, bool),
     TranslateTo(String),
     VideoQuality(u32),
@@ -295,7 +522,26 @@ pub enum Set {
     DownloadFormat(String),
     DownloadQuality(String),
     SeekStep(u64),
+    Crossfade(f32),
+    Loudness(String),
+    Equalizer(bool),
+    /// One band of the equaliser, and all of them.
+    Band(usize, f32),
+    Bands([f32; crate::audio::dsp::BANDS]),
+    Speed(f32),
+    Output(String),
+    ShuffleStyle(String),
+    WhenOver(String),
+    CarryOn(bool),
+    KeepHistory(bool),
+    Phone(bool),
+    PhoneWifi(bool),
+    MiniOnTop(bool),
+    CloseHides(bool),
     BotDir(String),
+    Discord(bool),
+    DiscordApp(String),
+    Updates(bool),
     /// Back to the defaults, and undoing that.
     Revert(&'static [Part]),
     UndoRevert,
@@ -329,10 +575,63 @@ pub enum Message {
     PlayFrom(Page, Option<PathBuf>),
     ShufflePage(Page),
     PlayNext(Vec<PathBuf>),
+    // Songs from YouTube that aren't in the library
+    PlayGuest(SongRef),
+    ReleasesFound(String, Result<Vec<Release>, String>),
+    ReleaseSongs(u64, Result<Vec<SongRef>, String>),
+    /// Only the albums, or only the others.
+    ReleaseKind(Option<bool>),
+    /// Opens a release and plays it.
+    PlayRelease(Box<Release>),
+    NewReleases(Vec<Release>),
+    Fetched(PathBuf, Result<(), String>),
+    /// Adds it to the library; and likes it.
+    Keep(PathBuf, bool),
+    Kept(PathBuf, bool, Result<Option<PathBuf>, String>),
+    /// Songs that go with this one.
+    Radio(PathBuf),
+    /// They start right away, or come at the end of the queue.
+    RadioFound(Result<Vec<SongRef>, String>, bool),
+    Discover(bool),
+    Discovered(Vec<SongRef>),
+    Indexed(Arc<search::Index>),
+    LookOnYoutube,
+    /// What YouTube has of an artist.
+    MoreFrom(String),
+    FromYoutube(String, Result<Vec<YtResult>, String>),
     Enqueue(Vec<PathBuf>),
     QueueJump(usize),
     QueueRemove(usize),
+    QueueMove(usize, usize),
+    /// Something is picked up, and is over a place where it can be dropped.
+    Lift(What),
+    Over(Spot),
+    NotOver(Spot),
+    /// Lets the list go by while something is held at its edge.
+    Edge,
     QueueClear,
+    QueueSave,
+    Tick,
+    LookAgain,
+    /// Whether files came into the music folder, or went.
+    FolderLooked(bool),
+    /// "Coming from another player".
+    FromElsewhere,
+    SetSleep(Option<Sleep>),
+    /// The page about what was listened to, for this time.
+    Listening(Period),
+    ForgetHistory,
+    /// Draws a picture of "Your listening".
+    Share(Shown),
+    Shared(Option<(Handle, Arc<Vec<u8>>)>),
+    SaveShared,
+    /// Where it went, unless no place was chosen.
+    SavedShared(Option<Result<PathBuf, String>>),
+    Outputs(Vec<(String, String)>),
+    /// The time set for sleeping is near.
+    Sleepy(Instant),
+    /// Songs, and maybe an artist, are not to be played (or again).
+    Unwanted(Vec<PathBuf>, Option<String>, bool),
 
     // Getting around
     Go(Page),
@@ -383,9 +682,25 @@ pub enum Message {
     PictureReady(Picture),
     /// Whether an artist is shown with a song's cover.
     ShowCover(String, bool),
+    /// A picture of one's own for a playlist, artist, album or genre.
+    PickPicture(Page),
+    PickedPicture(Page, Option<PathBuf>),
+    UsualPicture(Page),
     /// The music catalogue was asked about some songs.
     LookedUp(Result<(), String>),
     EveryHour,
+    Newer(Option<Newer>),
+    CloseAsked(window::Id),
+    /// The small window, or back to the usual one.
+    Mini,
+    /// (Whether the usual one filled the screen.)
+    Shrink(bool),
+    MiniLyrics,
+    MiniMove,
+    MiniResize,
+    OpenLink(&'static str),
+    /// It isn't told any more. (true: opens its page)
+    HideNewer(bool),
     ThumbWanted(PathBuf, bool),
     ThumbReady(PathBuf, bool, Option<Handle>),
     CoverReady(PathBuf, Option<Cover>),
@@ -399,14 +714,20 @@ pub enum Message {
     RemoveFrom(String, Vec<PathBuf>),
     AskDeletePlaylist(String),
     AskNew(Vec<PathBuf>),
+    /// A mix becomes a playlist, which stays as it is.
+    KeepMix(String),
     AskAdd(Vec<PathBuf>),
     AskRename(String),
     Export(String),
     ExportTo(String, Option<PathBuf>),
     Import,
-    ImportFrom(Option<PathBuf>),
+    ImportFrom(Vec<PathBuf>),
     ImportNext,
     ImportDownloaded(Result<Option<PathBuf>, String>),
+    /// Something about a song that a playlist is waiting for.
+    Wanted(playlist_io::Row, Deed),
+    /// The playlist, the song, and which video it is.
+    WantedFound(String, playlist_io::Row, Deed, Result<playlist_io::Row, String>),
     ImportScanned(Vec<Track>),
     /// The Discord bot's saved queue, both ways.
     SendToBot(String),
@@ -418,11 +739,14 @@ pub enum Message {
     TagOn(Tag, bool),
     TagAlbum(bool),
     TagSearchCover,
+    TagPickCover,
     TagSave,
 
     // Adding from YouTube
     OpenYoutube,
-    YtChecked(Option<String>),
+    /// Fetch the programs that YouTube needs.
+    GetTools,
+    ToolsHere(Result<(), String>),
     YtQuery(String),
     YtSubmit,
     YtResolved(Result<Resolved, String>),
@@ -436,10 +760,19 @@ pub enum Message {
 
     // Lyrics
     LyricsReady(lyrics::Done),
-    LyricsSyncLine(Duration),
+    /// The line that starts at the first was sung at the second.
+    LyricsSyncLine(Duration, Duration),
     LyricsNudge(f32),
     LyricsReset,
     LyricsReload,
+    /// Opens the dialog to choose others.
+    OtherLyrics,
+    LyricsQuery(String),
+    LyricsSearch,
+    LyricsFound(String, Result<Vec<lyrics::Offer>, String>),
+    LyricsChoose(usize),
+    LyricsPaste,
+    LyricsPasted(Option<String>),
     RemoveLanguage(&'static str),
 
     // Video
@@ -458,6 +791,16 @@ pub enum Message {
     PickedFolder(Option<PathBuf>),
     PickBackground,
     PickedBackground(Option<PathBuf>),
+    /// Everything the player knows, to a file and back.
+    Backup,
+    BackupTo(Option<PathBuf>),
+    Restore,
+    RestoreFrom(Option<PathBuf>),
+    CopyLook,
+    PasteLook,
+    PastedLook(Option<String>),
+    /// The next key pressed is for this action.
+    WaitForKey(&'static str),
     Fonts(Vec<String>),
     Loaded,
 
@@ -465,6 +808,10 @@ pub enum Message {
     Audio(AudioEvent),
     Mpris(MprisCommand),
     Tray(crate::tray::TrayCommand),
+    Phone(phone::Event),
+    /// Addresses at which the phone finds this computer.
+    PhoneLinks(Vec<String>),
+    PhoneLink(usize),
     CheckTheme,
 }
 
@@ -482,15 +829,18 @@ pub struct App {
 
     pub state: PlaybackState,
     pub current: Option<SongRef>,
-    /// What plays, in the order it plays.
-    pub queue: Vec<SongRef>,
-    pub pos: usize,
-    /// The queue's order from before it was shuffled.
-    unshuffled: Option<Vec<SongRef>>,
+    pub queue: Queue,
+    tuning: Tuning,
+    listening: Listening,
+    /// What the page about it shows.
+    pub figures: (Period, Figures),
+    pub sleep: Option<Sleep>,
+    /// The sound outputs there are: the system's name for each, and one to show.
+    pub outputs: Vec<(String, String)>,
+    /// Songs in a row that couldn't be played.
+    failed: usize,
     pub volume: f32,
     unmuted: f32,
-    pub shuffle: bool,
-    pub repeat: Repeat,
 
     pub library: Vec<SongRef>,
     pub scanned: bool,
@@ -513,6 +863,35 @@ pub struct App {
     pub genres: Vec<Group>,
     pub query: String,
     pub field: Field,
+    /// Names and lyrics ready to be searched, and whether they are up to date.
+    index: Arc<search::Index>,
+    indexed: bool,
+    /// Lines of lyrics with the words in the search box, by song.
+    pub lines: HashMap<PathBuf, String>,
+    /// Artists, albums and playlists for the words in the search box.
+    pub found_groups: Vec<Page>,
+    pub found: Found,
+    /// New music for the home page.
+    pub discover: Vec<SongRef>,
+    pub mixes: Vec<Mix>,
+    pub discovering: bool,
+    pub releases: Releases,
+    pub opened: Opened,
+    /// Of the library's artists.
+    pub new_releases: Vec<Release>,
+    /// The queue's song is still on its way from YouTube.
+    pub waiting: bool,
+    /// This one takes over as soon as it is here. (YouTube has everyone wait
+    /// some seconds for a song; the music goes on meanwhile.)
+    pub coming: Option<SongRef>,
+    /// Songs on their way; `None` when one couldn't be fetched.
+    fetching: HashMap<PathBuf, Option<iced::task::Handle>>,
+    /// Songs being added to the library.
+    pub keeping: HashSet<PathBuf>,
+    /// Songs of the shown playlist that the library doesn't have, and those
+    /// that are being looked for on YouTube.
+    pub wanted: Vec<playlist_io::Row>,
+    pub looking: Vec<playlist_io::Row>,
     pub sort: Option<(TableColumn, bool)>,
     pub grouped: bool,
     pub scroll: f32,
@@ -527,7 +906,13 @@ pub struct App {
     pub panel_width: f32,
     pub sidebar_width: f32,
     pub dragging: Option<Drag>,
+    pub lifted: Option<Lifted>,
+    /// A version of the player that is newer than this one.
+    pub newer: Option<Newer>,
     pub window: Size,
+    /// The small window, while it takes the usual one's place.
+    pub mini: Option<Mini>,
+    mini_size: Size,
     pub fullscreen: bool,
     pub controls: bool,
     pointer: Instant,
@@ -535,6 +920,9 @@ pub struct App {
     pub dialog: Option<Dialog>,
     status: Option<(String, Instant)>,
     import_job: Option<ImportJob>,
+    /// The music folder is being looked at, and there was something new.
+    watching: bool,
+    noticed: bool,
 
     pub book: Book,
     pub lyrics_offset: f32,
@@ -546,7 +934,8 @@ pub struct App {
 
     pub video_on: bool,
     pub video: VideoState,
-    video_retry: bool,
+    /// How often new links were asked for, for this song.
+    video_retries: u8,
 
     /// The layout as it is drawn, on its way to what the settings say.
     pub glide: Glide,
@@ -556,6 +945,10 @@ pub struct App {
     pub last_panel: Panel,
     /// Until the next change of a setting.
     pub reverted: Option<Reverted>,
+    /// Hue, saturation and brightness of the colour being chosen: a grey
+    /// alone wouldn't tell its hue.
+    pub picking: [f32; 3],
+    pub tools: Tools,
     pub fonts: Vec<String>,
     pub logo: Handle,
     pub iced_theme: Theme,
@@ -565,17 +958,67 @@ pub struct App {
     mpris_cmds: Shared<MprisCommand>,
     mpris_tx: UnboundedSender<MprisUpdate>,
     tray_cmds: Shared<crate::tray::TrayCommand>,
+    /// Somebody started the player again.
+    calls: Shared<()>,
+    /// The window was closed, but the music goes on.
+    put_away: bool,
     /// "Title — Artist" for the tray icon's tooltip.
     tray_tx: UnboundedSender<String>,
+    phone_events: Shared<phone::Event>,
+    pub phone: Phone,
+}
+
+/// What this app knows about the player on the phone.
+pub struct Phone {
+    server: Option<phone::Server>,
+    events: UnboundedSender<phone::Event>,
+    pub error: Option<String>,
+    /// Addresses without the key, and which of them is shown.
+    pub links: Vec<String>,
+    pub link: usize,
+    /// The shown one with the key, and as a picture for the phone's camera.
+    pub address: String,
+    pub qr: Option<Handle>,
+    /// To type instead.
+    pub code: String,
 }
 
 pub const SEARCH_ID: &str = "search";
 pub const DIALOG_ID: &str = "dialog";
 pub const LIST_ID: &str = "list";
 
+/// What is open after the start.
+fn start_page(cfg: &Config, last: Option<&str>) -> Page {
+    match cfg.start_page.as_str() {
+        "songs" => Page::Songs,
+        "liked" => Page::Liked,
+        "last" => match last.and_then(|p| serde_json::from_str(p).ok()) {
+            Some(Page::Search | Page::Settings(_) | Page::Releases(_) | Page::Release(_)) | None => Page::Home,
+            Some(Page::Playlist(name)) if !persist::playlist_names().contains(&name) => Page::Home,
+            Some(page) => page,
+        },
+        _ => Page::Home,
+    }
+}
+
+fn set_color(c: &mut Config, which: ColorOf, text: String) {
+    if matches!(which, ColorOf::Base | ColorOf::Panels | ColorOf::Text) {
+        (c.theme_mode, c.theme_preset) = ("manual".into(), theme::OWN.into());
+    }
+    *which.field(c) = text;
+}
+
+fn find_outputs() -> Task<Message> {
+    Task::perform(async { tokio::task::spawn_blocking(crate::audio::output::outputs).await.unwrap_or_default() }, Message::Outputs)
+}
+
 /// Where the pointer is, for menus. Kept outside the app: as a message, every
 /// movement would rebuild the window.
 static POINTER: Mutex<Point> = Mutex::new(Point::ORIGIN);
+
+pub fn pointer() -> Point {
+    *POINTER.lock().unwrap()
+}
 
 impl App {
     fn new() -> (Self, Task<Message>) {
@@ -584,17 +1027,22 @@ impl App {
         let cfg = Config::clone(&config::get());
         let saved = crate::state::load();
 
-        let mut audio = AudioPlayer::spawn();
+        let tuning = Tuning::from(&cfg);
+        let mut audio = AudioPlayer::spawn(tuning.clone());
         let audio_events = Arc::new(Mutex::new(Some(audio.take_events())));
         let clock = audio.clock.clone();
         let live = audio.live.clone();
         let (mpris_cmd_tx, mpris_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (mpris_tx, mpris_rx) = tokio::sync::mpsc::unbounded_channel();
-        mpris::launch(mpris_cmd_tx, mpris_rx);
+        mpris::launch(mpris_cmd_tx, mpris_rx, clock.clone());
+        crate::discord::launch(clock.clone());
         let (tray_cmd_tx, tray_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (tray_tx, tray_rx) = tokio::sync::mpsc::unbounded_channel();
         crate::tray::launch(tray_cmd_tx, tray_rx);
 
+        let (phone_tx, phone_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let page = start_page(&cfg, saved.page.as_deref());
         let volume = saved.volume.unwrap_or(cfg.volume).clamp(0.0, 1.0);
         audio.send(AudioCommand::SetVolume(volume));
         let (liked, plays, hidden) = persist::get(|db| (db.favorites.clone(), db.play_counts.clone(), db.hidden_artists_albums.clone()));
@@ -607,13 +1055,15 @@ impl App {
             live,
             state: PlaybackState::Stopped,
             current: None,
-            queue: Vec::new(),
-            pos: 0,
-            unshuffled: None,
+            queue: Queue::new(cfg.shuffle, repeat),
+            tuning,
+            listening: Listening::default(),
+            figures: (Period::Week, Figures::default()),
+            sleep: None,
+            outputs: Vec::new(),
+            failed: 0,
             volume,
             unmuted: if volume > 0.0 { volume } else { 0.5 },
-            shuffle: cfg.shuffle,
-            repeat,
             library: Vec::new(),
             scanned: false,
             liked,
@@ -621,7 +1071,7 @@ impl App {
             hidden,
             looking_up: false,
             languages: Vec::new(),
-            page: Page::Home,
+            page,
             section: Section::Look,
             back: Vec::new(),
             forward: Vec::new(),
@@ -631,6 +1081,23 @@ impl App {
             genres: Vec::new(),
             query: String::new(),
             field: Field::All,
+            index: Arc::default(),
+            indexed: false,
+            lines: HashMap::new(),
+            found_groups: Vec::new(),
+            found: Found::default(),
+            discover: Vec::new(),
+            mixes: Vec::new(),
+            discovering: false,
+            releases: Releases::default(),
+            opened: Opened::default(),
+            new_releases: Vec::new(),
+            waiting: false,
+            coming: None,
+            fetching: HashMap::new(),
+            keeping: HashSet::new(),
+            wanted: Vec::new(),
+            looking: Vec::new(),
             sort: None,
             grouped: persist::get(|db| db.group_by_album),
             scroll: 0.0,
@@ -643,7 +1110,11 @@ impl App {
             panel_width: saved.lyrics_width.unwrap_or(WIDTHS.1).clamp(280.0, 720.0),
             sidebar_width: saved.sidebar_width.unwrap_or(WIDTHS.0).clamp(180.0, 400.0),
             dragging: None,
+            lifted: None,
+            newer: None,
             window: saved.window.map_or(START, |(w, h)| Size::new(w as f32, h as f32)),
+            mini: None,
+            mini_size: saved.mini.map_or(mini::LOW, |(w, h)| Size::new(w as f32, h as f32)),
             fullscreen: false,
             controls: true,
             pointer: Instant::now(),
@@ -651,6 +1122,8 @@ impl App {
             dialog: None,
             status: None,
             import_job: None,
+            watching: false,
+            noticed: false,
             book: Book::default(),
             lyrics_offset: 0.0,
             cover: None,
@@ -659,11 +1132,13 @@ impl App {
             thumb_order: VecDeque::new(),
             video_on: false,
             video: VideoState::Idle,
-            video_retry: false,
+            video_retries: 0,
             glide: Glide::new(Arrangement::default()),
             card_size: 0.0,
             last_panel: Panel::Lyrics,
             reverted: None,
+            picking: [0.0; 3],
+            tools: Tools { missing: crate::tools::missing(), ..Tools::default() },
             fonts: Vec::new(),
             logo: Handle::from_bytes(TUX_PNG),
             iced_theme: Theme::Dark,
@@ -672,17 +1147,23 @@ impl App {
             mpris_cmds: Arc::new(Mutex::new(Some(mpris_cmd_rx))),
             mpris_tx,
             tray_cmds: Arc::new(Mutex::new(Some(tray_cmd_rx))),
+            calls: Arc::new(Mutex::new(crate::once::calls())),
+            put_away: false,
             tray_tx,
+            phone_events: Arc::new(Mutex::new(Some(phone_rx))),
+            phone: Phone { server: None, events: phone_tx, error: None, links: Vec::new(), link: 0, address: String::new(), qr: None, code: String::new() },
             cfg,
         };
         app.apply_look();
+        let _ = app.run_phone(); // (nothing more to do before there is a library)
         app.tell(MprisUpdate::Volume(volume as f64));
-        app.tell(MprisUpdate::Shuffle(app.shuffle));
+        app.tell(MprisUpdate::Shuffle(app.queue.shuffle));
         app.tell(MprisUpdate::Loop(app.loop_status()));
         app.tell(MprisUpdate::Status(PlaybackStatus::Stopped));
         app.glide = Glide::new(app.arrangement());
         let scan = app.scan();
-        (app, scan)
+        let newer = app.look_for_newer();
+        (app, Task::batch([scan, newer, Task::future(crate::tools::keep_fresh()).discard()]))
     }
 
     // ── What the views ask ───────────────────────────────────────────────────
@@ -691,8 +1172,20 @@ impl App {
         self.library.iter().find(|s| s.path() == path)
     }
 
+    /// A song that is shown but isn't in the library.
+    pub fn guest(&self, path: &Path) -> Option<SongRef> {
+        let known = self.found.songs.iter().chain(&self.discover).chain(&self.opened.songs).chain(&self.queue.songs).chain(&self.current);
+        known.into_iter().find(|s| s.path() == path).cloned().or_else(|| self.wanted.iter().filter_map(stream::of_row).find(|s| s.path() == path))
+    }
+
+    /// The library's own version of a song from YouTube.
+    pub fn own(&self, path: &Path) -> Option<&SongRef> {
+        let id = stream::id_of(path)?;
+        self.library.iter().find(|s| s.track.yt_id.as_deref() == Some(id))
+    }
+
     pub fn is_liked(&self, path: &Path) -> bool {
-        self.liked.contains(path)
+        self.liked.contains(path) || self.own(path).is_some_and(|s| self.liked.contains(s.path()))
     }
 
     pub fn play_count(&self, path: &Path) -> u32 {
@@ -781,25 +1274,9 @@ impl App {
                 let mut seen = HashSet::new();
                 paths.iter().filter(|p| seen.insert(p.as_path())).filter_map(|p| by_path.get(p.as_path()).map(|s| (*s).clone())).collect()
             }
-            Page::Search => {
-                let q = self.query.trim().to_lowercase();
-                if q.is_empty() {
-                    return Vec::new();
-                }
-                let has = |s: &str| s.to_lowercase().contains(&q);
-                pick(&|s| {
-                    let t = &s.track;
-                    let title = has(&s.title) || has(&t.title);
-                    let artist = has(&s.artist) || has(&t.artist);
-                    match self.field {
-                        Field::All => title || artist || has(&s.album) || has(&s.genre),
-                        Field::Title => title,
-                        Field::Artist => artist,
-                        Field::Album => has(&s.album),
-                        Field::Genre => has(&s.genre),
-                    }
-                })
-            }
+            Page::Search => self.list.clone(),
+            Page::Twice => playlist_io::twice(&self.library),
+            Page::Mix(name) => self.mixes.iter().find(|m| m.name == *name).map(|m| m.songs.clone()).unwrap_or_default(),
             _ => self.library.clone(),
         }
     }
@@ -811,6 +1288,9 @@ impl App {
     /// Colour for the lyrics: tinted with the cover when that is bright
     /// (white would wash out on it), the theme's text colour otherwise.
     pub fn lyrics_color(&self) -> iced::Color {
+        if let Some(own) = theme::parse_color_str(&self.cfg.lyrics_color) {
+            return own;
+        }
         match &self.cover {
             Some(c) if self.cfg.background_kind == "album" && c.tone.is_bright() && !theme::is_light() => c.tone.lyrics_tint(),
             _ => theme::text(),
@@ -852,7 +1332,7 @@ impl App {
     }
 
     fn loop_status(&self) -> LoopStatus {
-        match self.repeat {
+        match self.queue.repeat {
             Repeat::Off => LoopStatus::None,
             Repeat::All => LoopStatus::Playlist,
             Repeat::One => LoopStatus::Track,
@@ -860,7 +1340,10 @@ impl App {
     }
 
     fn say(&mut self, text: impl Into<String>) {
-        self.status = Some((text.into(), Instant::now() + Duration::from_secs(6)));
+        let text = text.into();
+        // (Long enough to read it.)
+        let time = Duration::from_millis((text.chars().count() as u64 * 60).max(6000));
+        self.status = Some((text, Instant::now() + time));
     }
 
     fn save_state(&self) {
@@ -869,8 +1352,10 @@ impl App {
             show_lyrics: Some(self.panel == Some(Panel::Lyrics)),
             lyrics_width: Some(self.panel_width),
             sidebar_width: Some(self.sidebar_width),
-            window: (!self.fullscreen).then_some((self.window.width as u32, self.window.height as u32)),
+            window: (!self.fullscreen).then_some(self.mini.as_ref().map_or(self.window, |m| m.usual)).map(|s| (s.width as u32, s.height as u32)),
+            mini: Some((self.mini_size.width as u32, self.mini_size.height as u32)),
             lyrics_romaji: None,
+            page: if self.cfg.start_page == "last" { serde_json::to_string(&self.page).ok() } else { None },
         });
     }
 
@@ -888,7 +1373,10 @@ impl App {
             "cover" => self.cover.as_ref().map(|c| theme::readable(c.tone.accent)),
             hex => theme::parse_color_str(hex),
         });
-        icons::set_ui_font(&self.cfg.ui_font);
+        icons::set_fonts(&self.cfg.ui_font, &self.cfg.lyrics_font);
+        if let Some(server) = &self.phone.server {
+            server.set_look(phone::Look::now());
+        }
         self.iced_theme = Theme::custom(
             "player",
             iced::theme::Palette {
@@ -904,7 +1392,11 @@ impl App {
 
     /// Works out the page's list again after something changed.
     fn refresh(&mut self) {
-        let mut list = if self.page.is_list() { self.songs_of(&self.page) } else { Vec::new() };
+        let mut list = match self.page {
+            Page::Search => self.search(),
+            _ if self.page.is_list() => self.songs_of(&self.page),
+            _ => Vec::new(),
+        };
         if let Some((col, up)) = self.sort {
             let key = |s: &SongRef| s.title.to_lowercase();
             list.sort_by(|a, b| {
@@ -928,12 +1420,16 @@ impl App {
             list.sort_by_cached_key(|s| s.album.to_lowercase());
         }
         self.list = list;
+        self.wanted = match &self.page {
+            Page::Playlist(name) => persist::get(|db| db.wanted.get(name).cloned()).unwrap_or_default(),
+            _ => Vec::new(),
+        };
     }
 
     /// Artists, albums and genres, after the library changed.
     fn regroup(&mut self) {
         let hidden = |name: &str, artist: bool| self.hidden.iter().any(|(n, a)| *a == artist && n == name);
-        let group = |name_of: &dyn Fn(&SongRef) -> String, picture_of: &dyn Fn(&SongRef) -> Option<Picture>| -> Vec<Group> {
+        let group = |page: fn(String) -> Page, name_of: &dyn Fn(&SongRef) -> String, picture_of: &dyn Fn(&SongRef) -> Option<Picture>| -> Vec<Group> {
             let mut order: Vec<String> = Vec::new();
             let mut found: HashMap<String, Group> = HashMap::new();
             for s in &self.library {
@@ -956,7 +1452,9 @@ impl App {
             }
             order.sort();
             let with_picture = |mut g: Group| {
-                if let Some(p) = g.picture.as_ref().filter(|p| p.is_here()) {
+                if let Some(own) = page(g.name.clone()).pictured().and_then(|p| pictures::own(&p)) {
+                    (g.cover, g.picture) = (own, None);
+                } else if let Some(p) = g.picture.as_ref().filter(|p| p.is_here()) {
                     g.cover = p.file();
                 }
                 g
@@ -964,39 +1462,115 @@ impl App {
             order.into_iter().filter_map(|k| found.remove(&k)).map(with_picture).collect()
         };
         let has_own = |artist: &str| self.cfg.look_up && !artist.is_empty() && artist != crate::locale::get().unknown && !shows_cover(artist);
-        let mut artists = group(&|s| artist_of(s).to_string(), &|s| has_own(&s.artist).then(|| Picture::Artist(s.artist.to_lowercase())));
-        let mut albums = group(&|s| s.album.clone(), &|s| (!s.album_art.is_empty()).then(|| Picture::Album(s.album_art.clone())));
-        let genres = group(&|s| s.genre.clone(), &|_| None);
+        let mut artists = group(Page::Artist, &|s| artist_of(s).to_string(), &|s| has_own(&s.artist).then(|| Picture::Artist(s.artist.to_lowercase())));
+        let mut albums = group(Page::Album, &|s| s.album.clone(), &|s| (!s.album_art.is_empty()).then(|| Picture::Album(s.album_art.clone())));
+        let genres = group(Page::Genre, &|s| s.genre.clone(), &|_| None);
         artists.retain(|g| !hidden(&g.name, true));
         albums.retain(|g| !hidden(&g.name, false));
         (self.artists, self.albums, self.genres) = (artists, albums, genres);
     }
 
+    /// What the library has for the words in the search box. Songs with them
+    /// only in their lyrics come last.
+    fn search(&mut self) -> Vec<SongRef> {
+        let found = self.index.find(&self.library, &self.query, self.field, |p| self.play_count(p));
+        let mut songs = found.songs;
+        for (song, _) in &found.lines {
+            if !songs.iter().any(|s| s.path() == song.path()) {
+                songs.push(song.clone());
+            }
+        }
+        self.lines = found.lines.into_iter().map(|(s, line)| (s.path().to_path_buf(), line)).collect();
+
+        let meant = self.index.meant(&self.query);
+        let meant = |name: &str| !name.is_empty() && meant(name);
+        let (artists, albums) = (matches!(self.field, Field::All | Field::Artist), matches!(self.field, Field::All | Field::Album));
+        let artists = self.artists.iter().filter(|g| artists && meant(&g.name)).map(|g| Page::Artist(g.name.clone())).take(4);
+        let albums = self.albums.iter().filter(|g| albums && meant(&g.name)).map(|g| Page::Album(g.name.clone())).take(4);
+        let playlists = persist::playlist_names().into_iter().filter(|n| self.field == Field::All && meant(n)).map(Page::Playlist).take(4);
+        let groups = artists.chain(albums).chain(playlists).collect();
+        self.found_groups = groups;
+        songs
+    }
+
+    /// Works out the figures of "Your listening", if they are being looked at.
+    fn count_listening(&mut self) {
+        if self.page == Page::Listening {
+            self.figures.1 = crate::history::figures(self.figures.0, &self.library);
+        }
+    }
+
     fn set_library(&mut self, tracks: Vec<Track>) -> Task<Message> {
         let shown = self.list.first().map(|s| s.path().to_path_buf());
         self.library = tracks.into_iter().map(|t| Arc::new(Song::new(t, self.cfg.clean_titles))).collect();
-        self.scanned = true;
+        playlist_io::fill(&self.library);
+        let first = !std::mem::replace(&mut self.scanned, true);
         // The queue and the playing song keep their place, with new names.
+        // Songs from YouTube that are in the library now become its own.
         let by_path: HashMap<PathBuf, SongRef> = self.library.iter().map(|s| (s.path().to_path_buf(), s.clone())).collect();
-        let renew = |s: &mut SongRef| {
-            if let Some(new) = by_path.get(s.path()) {
-                *s = new.clone();
-            }
-        };
-        self.queue.iter_mut().for_each(renew);
-        self.unshuffled.iter_mut().flatten().for_each(renew);
-        self.current.iter_mut().for_each(renew);
+        let by_id: HashMap<&str, &SongRef> = self.library.iter().filter_map(|s| Some((s.track.yt_id.as_deref()?, s))).collect();
+        let find = |p: &Path| by_path.get(p).or_else(|| by_id.get(stream::id_of(p)?).copied()).cloned();
+        self.queue.renew(find);
+        for songs in [&mut self.found.songs, &mut self.discover, &mut self.opened.songs] {
+            songs.iter_mut().for_each(|s| *s = find(s.path()).unwrap_or_else(|| s.clone()));
+        }
+        let new = self.current.as_ref().and_then(|s| find(s.path()));
+        let moved = new.as_ref().map(|s| s.path()) != self.current.as_ref().map(|s| s.path());
+        if new.is_some() {
+            self.current = new;
+        }
+        self.indexed = false;
+        let carry_on = if first && self.cfg.carry_on { self.carry_on(&by_path) } else { Task::none() };
+        let carry_on = if first { Task::batch([carry_on, self.update(Message::Discover(false))]) } else { carry_on };
+        self.mark_own_releases();
+        if self.cfg.mixes {
+            self.mixes = crate::mixes::of(&self.library);
+        }
+        let carry_on = if moved { Task::batch([carry_on, self.find_lyrics()]) } else { carry_on };
         self.regroup();
         self.refresh();
+        self.count_listening();
+        let carry_on = Task::batch([carry_on, self.find_new_releases()]);
+        let index = match &self.phone.server {
+            Some(server) => {
+                server.set_library(&self.library, &[]);
+                self.make_index()
+            }
+            None => Task::none(),
+        };
+        let carry_on = Task::batch([carry_on, index]);
         // An open album that has another name now stays open.
         let shown = shown.and_then(|p| self.song(&p).cloned());
         match (&mut self.page, shown) {
             (Page::Album(name), Some(s)) if self.list.is_empty() && !s.album.is_empty() => name.clone_from(&s.album),
             (Page::Genre(name), Some(s)) if self.list.is_empty() && !s.genre.is_empty() => name.clone_from(&s.genre),
-            _ => return self.leave_empty_groups(),
+            _ => return Task::batch([carry_on, self.leave_empty_groups()]),
         }
         self.refresh();
-        self.leave_empty_groups()
+        Task::batch([carry_on, self.leave_empty_groups()])
+    }
+
+    /// The queue as it was when the player was closed, ready to go on.
+    fn carry_on(&mut self, by_path: &HashMap<PathBuf, SongRef>) -> Task<Message> {
+        if self.current.is_some() {
+            return Task::none();
+        }
+        let Some(at) = self.queue.load(|p| by_path.get(p).cloned().or_else(|| stream::remember(p))) else { return Task::none() };
+        let Some(song) = self.queue.current().cloned() else { return Task::none() };
+        if !stream::is_here(song.path()) {
+            self.current = Some(song);
+            return Task::none();
+        }
+        self.audio.send(AudioCommand::Load(song.path().to_path_buf(), at));
+        self.listening.begin(&song, false);
+        self.lyrics_offset = persist::lyrics_offset(&song.path().to_path_buf());
+        self.current = Some(song.clone());
+        self.state = PlaybackState::Paused;
+        self.tell(MprisUpdate::Shuffle(self.queue.shuffle));
+        self.tell(MprisUpdate::Loop(self.loop_status()));
+        self.tell_track(None);
+        self.tell(MprisUpdate::Status(PlaybackStatus::Paused));
+        Task::batch([find_cover(song.path().to_path_buf()), self.find_lyrics()])
     }
 
     /// The library again, after something changed about the names shown.
@@ -1042,70 +1616,158 @@ impl App {
 
     // ── Playing ──────────────────────────────────────────────────────────────
 
-    fn play_list(&mut self, songs: Vec<SongRef>, from: Option<&Path>, shuffled: bool) -> Task<Message> {
+    fn play_list(&mut self, mut songs: Vec<SongRef>, from: Option<&Path>, shuffled: bool) -> Task<Message> {
+        // Unwanted songs are heard only when they are picked themselves.
+        songs.retain(|s| from == Some(s.path()) || !is_unwanted(s));
         if songs.is_empty() {
             return Task::none();
         }
-        self.unshuffled = None;
-        self.queue = songs;
-        let start = from.and_then(|p| self.queue.iter().position(|s| s.path() == p));
-        if shuffled || self.shuffle {
-            self.shuffle = true;
+        self.coming = None;
+        if shuffled {
+            self.queue.shuffle = true;
             self.tell(MprisUpdate::Shuffle(true));
-            self.shuffle_rest(start);
-            return self.start(0);
         }
-        self.start(start.unwrap_or(0))
-    }
-
-    /// Shuffles the queue behind `first` (a song that plays at once), or all
-    /// of it, remembering the order it had.
-    fn shuffle_rest(&mut self, first: Option<usize>) {
-        use rand::seq::SliceRandom;
-        self.unshuffled = Some(self.queue.clone());
-        let head = first.map(|i| self.queue.remove(i));
-        self.queue.shuffle(&mut rand::thread_rng());
-        if let Some(h) = head {
-            self.queue.insert(0, h);
-        }
-        self.pos = 0;
+        self.queue.fill(songs, from);
+        self.queue.save();
+        self.start(self.queue.pos)
     }
 
     fn start(&mut self, pos: usize) -> Task<Message> {
-        let Some(song) = self.queue.get(pos).cloned() else { return Task::none() };
-        self.pos = pos;
+        self.queue.go_to(pos);
+        let Some(song) = self.queue.current().cloned() else { return Task::none() };
+        // What isn't wanted any more needn't be fetched.
+        let coming = self.coming.as_ref().map(|s| s.path());
+        self.fetching.retain(|p, handle| handle.is_some() && (p == song.path() || Some(p.as_path()) == coming));
+        if !stream::is_here(song.path()) {
+            self.stop();
+            self.waiting = true;
+            self.cover = None;
+            self.current = Some(song.clone());
+            self.tell_track(None);
+            return Task::batch([self.fetch(song), self.sync_video(), self.find_lyrics()]);
+        }
+        self.waiting = false;
+        self.audio.send(AudioCommand::Play(song.path().to_path_buf()));
+        self.began()
+    }
+
+    /// Has a song brought from YouTube, to be played.
+    fn fetch(&mut self, song: SongRef) -> Task<Message> {
         let path = song.path().to_path_buf();
-        self.audio.send(AudioCommand::Play(path.clone()));
+        if self.fetching.contains_key(&path) {
+            return Task::none();
+        }
+        let done = path.clone();
+        let (task, handle) = Task::perform(stream::fetch(song), move |result| Message::Fetched(done.clone(), result)).abortable();
+        self.fetching.insert(path, Some(handle.abort_on_drop()));
+        task
+    }
+
+    /// The next song, if it still has to come from YouTube.
+    fn to_fetch(&self) -> Option<SongRef> {
+        let next = self.queue.after(true).filter(|_| self.is_playing()).and_then(|i| self.queue.songs.get(i))?;
+        (!self.fetching.contains_key(next.path()) && !stream::is_here(next.path())).then(|| next.clone())
+    }
+
+    /// The queue's song has begun: it was started, or the last one ended.
+    fn began(&mut self) -> Task<Message> {
+        let Some(song) = self.queue.current().cloned() else { return Task::none() };
+        let path = song.path().to_path_buf();
         self.state = PlaybackState::Playing;
         self.lyrics_offset = persist::lyrics_offset(&path);
         self.screen.blank();
         self.video = VideoState::Idle;
-        self.video_retry = false;
+        self.video_retries = 0;
 
-        persist::add_to_recently_played(path.clone());
-        self.plays.insert(path.clone(), persist::increment_play_count(path.clone()));
-        if matches!(self.page, Page::Recent | Page::MostPlayed) {
+        self.listening.begin(&song, true);
+        let guest = stream::is_guest(&path);
+        let mut more = Task::none();
+        if self.cfg.when_over == "more" && self.queue.after(true).is_none() {
+            if guest {
+                more = Task::perform(stream::radio(song.clone(), self.library.clone()), |r| Message::RadioFound(r, false));
+            } else {
+                self.queue.add_more(&self.library, is_unwanted);
+                self.queue.save();
+            }
+        }
+        self.queue.save_place(Duration::ZERO);
+        if guest {
+            stream::heard(&path);
+        } else {
+            persist::add_to_recently_played(path.clone());
+        }
+        if self.page == Page::Recent {
             self.refresh();
         }
+        self.count_listening();
 
         self.current = Some(song.clone());
         self.tell_track(None);
         self.tell(MprisUpdate::Status(PlaybackStatus::Playing));
         let _ = self.tray_tx.send(format!("{} — {}", song.title, song.artist));
         if self.cfg.notifications {
-            spawn_detached(std::process::Command::new("notify-send").args([
-                APP_NAME,
-                &format!("{} — {}", song.title, song.artist),
-                "--icon=tort-music-player",
-                "--expire-time=3000",
-                "--urgency=low",
-            ]));
+            crate::system::notify(APP_NAME, &format!("{} — {}", song.title, song.artist), "tort-music-player");
         }
-        Task::batch([find_cover(path), self.find_lyrics(), self.sync_video()])
+        Task::batch([find_cover(path), self.find_lyrics(), self.sync_video(), more])
+    }
+
+    /// Every few seconds while music plays.
+    fn tick(&mut self) {
+        self.look_again();
+        self.queue.save_place(self.clock.position());
+        if let Some(song) = self.listening.just_counted() {
+            let path = song.path().to_path_buf();
+            if !stream::is_guest(&path) {
+                self.plays.insert(path.clone(), persist::increment_play_count(path));
+            }
+            self.failed = 0;
+            if self.page == Page::MostPlayed {
+                self.refresh();
+            }
+        }
+    }
+
+    /// Shows what the terminal client has changed, if it is open too.
+    fn look_again(&mut self) {
+        if persist::look_again() {
+            self.read_library();
+            self.regroup();
+            self.refresh();
+        }
+    }
+
+    fn read_library(&mut self) {
+        (self.liked, self.plays, self.hidden, self.grouped) = persist::get(|db| (db.favorites.clone(), db.play_counts.clone(), db.hidden_artists_albums.clone(), db.group_by_album));
+    }
+
+    /// Marks songs, or all of an artist's, as not to be played; or takes the
+    /// marks away.
+    fn set_unwanted(&mut self, songs: &[PathBuf], artist: Option<&str>, on: bool) -> Task<Message> {
+        crate::queue::set_unwanted(songs, artist, on);
+        if !on {
+            return Task::none();
+        }
+        self.discover.retain(|s| !is_unwanted(s));
+        self.new_releases.retain(|r| !is_unwanted_artist(&r.artist));
+        let gone: HashSet<PathBuf> = self.queue.songs.iter().filter(|s| is_unwanted(s) && !self.is_current(s.path())).map(|s| s.path().to_path_buf()).collect();
+        self.queue.forget(|s| gone.contains(s.path()));
+        self.queue.save();
+        match &self.current {
+            Some(c) if self.is_playing() && is_unwanted(c) => self.next(false),
+            _ => Task::none(),
+        }
+    }
+
+    fn look_for_newer(&self) -> Task<Message> {
+        if !self.cfg.updates {
+            return Task::none();
+        }
+        Task::perform(update::look("CodingTort/vr_hv1-music-player"), Message::Newer)
     }
 
     fn tell_track(&self, art_url: Option<String>) {
         if let Some(s) = &self.current {
+            crate::discord::now(s);
             self.tell(MprisUpdate::Metadata {
                 title: s.title.clone(),
                 artist: s.artist.clone(),
@@ -1118,18 +1780,23 @@ impl App {
 
     fn pause(&mut self) {
         self.audio.send(AudioCommand::Pause);
+        self.listening.set_playing(false);
+        self.queue.save_place(self.clock.position());
         self.state = PlaybackState::Paused;
         self.tell(MprisUpdate::Status(PlaybackStatus::Paused));
     }
 
     fn resume(&mut self) {
         self.audio.send(AudioCommand::Resume);
+        self.listening.set_playing(true);
         self.state = PlaybackState::Playing;
         self.tell(MprisUpdate::Status(PlaybackStatus::Playing));
     }
 
     fn stop(&mut self) {
         self.audio.send(AudioCommand::Stop);
+        self.listening.end();
+        self.waiting = false;
         self.state = PlaybackState::Stopped;
         self.tell(MprisUpdate::Status(PlaybackStatus::Stopped));
     }
@@ -1138,7 +1805,11 @@ impl App {
         match self.state {
             PlaybackState::Playing => self.pause(),
             PlaybackState::Paused => self.resume(),
-            PlaybackState::Stopped if !self.queue.is_empty() => return self.start(self.pos),
+            PlaybackState::Stopped if self.waiting => {
+                self.waiting = false;
+                self.fetching.clear();
+            }
+            PlaybackState::Stopped if !self.queue.is_empty() => return self.start(self.queue.pos),
             PlaybackState::Stopped => {
                 let songs = if self.list.is_empty() { self.library.clone() } else { self.list.clone() };
                 let from = self.selected.first().cloned();
@@ -1150,26 +1821,62 @@ impl App {
 
     /// The next song; `by_itself` when the last one ended.
     fn next(&mut self, by_itself: bool) -> Task<Message> {
-        if by_itself && self.repeat == Repeat::One {
-            return self.start(self.pos);
+        match self.queue.after(by_itself).filter(|_| !(by_itself && self.sleep.take_if(|s| *s == Sleep::EndOfSong).is_some())) {
+            Some(i) => self.start(i),
+            None => {
+                self.stop();
+                Task::none()
+            }
         }
-        if self.pos + 1 < self.queue.len() {
-            return self.start(self.pos + 1);
-        }
-        if self.queue.is_empty() || (by_itself && self.repeat == Repeat::Off) {
-            self.stop();
-            return Task::none();
-        }
-        self.start(0)
     }
 
     fn previous(&mut self) -> Task<Message> {
         // As everywhere: back to the start of the song first.
-        if self.clock.position() > Duration::from_secs(3) || self.queue.len() < 2 {
+        if self.clock.position() > Duration::from_secs(3) || self.queue.songs.len() < 2 {
             self.audio.send(AudioCommand::Seek(Duration::ZERO));
             return Task::none();
         }
-        self.start(if self.pos == 0 { self.queue.len() - 1 } else { self.pos - 1 })
+        self.queue.before().map_or_else(Task::none, |i| self.start(i))
+    }
+
+    /// Goes to sleep then, or not at all.
+    fn set_sleep(&mut self, sleep: Option<Sleep>) -> Task<Message> {
+        if self.sleep.take().is_some_and(|s| matches!(s, Sleep::At(t) if t < Instant::now() + SLEEPY)) && self.is_playing() {
+            self.audio.send(AudioCommand::Resume); // it was fading out already
+        }
+        self.sleep = sleep;
+        let Some(Sleep::At(at)) = sleep else { return Task::none() };
+        Task::perform(tokio::time::sleep_until((at - SLEEPY).into()), move |_| Message::Sleepy(at))
+    }
+
+    /// Gets names and lyrics ready to be searched.
+    fn make_index(&mut self) -> Task<Message> {
+        if std::mem::replace(&mut self.indexed, true) {
+            return Task::none();
+        }
+        Task::perform(search::Index::build(self.library.clone()), |index| Message::Indexed(Arc::new(index)))
+    }
+
+    /// Songs that come next, or at the end.
+    fn enqueue(&mut self, songs: Vec<SongRef>, next: bool) -> Task<Message> {
+        self.menu = None;
+        if self.current.is_none() {
+            return self.play_list(songs, None, false);
+        }
+        if next {
+            self.say(count(songs.len(), "song plays next", "songs play next"));
+            self.queue.play_next(songs);
+        } else {
+            self.say(count(songs.len(), "song added to the queue", "songs added to the queue"));
+            self.queue.add(songs);
+        }
+        self.queue_changed();
+        Task::none()
+    }
+
+    fn queue_changed(&mut self) {
+        self.queue.save();
+        self.queue.save_place(self.clock.position());
     }
 
     fn set_volume(&mut self, v: f32) {
@@ -1184,11 +1891,25 @@ impl App {
     /// Everything the lyrics view still needs for the playing song.
     fn find_lyrics(&mut self) -> Task<Message> {
         let Some(song) = &self.current else { return Task::none() };
-        if self.panel != Some(Panel::Lyrics) && !self.now_open {
+        let in_mini = self.mini.is_some() && mini::has_lyrics(self.window);
+        if self.panel != Some(Panel::Lyrics) && !self.now_open && !in_mini {
             return Task::none();
         }
         let q = Query::from(&song.track);
         Task::batch(self.book.needed(&q).into_iter().map(|job| Task::perform(job.run(), Message::LyricsReady)))
+    }
+
+    /// Other lyrics were chosen for the song in the dialog.
+    fn took_lyrics(&mut self) -> Task<Message> {
+        let Some(Dialog::Lyrics(d)) = self.dialog.take() else { return Task::none() };
+        self.book.forget(d.song.path());
+        // (The others were timed differently.)
+        persist::set_lyrics_offset(d.song.path().to_path_buf(), 0.0);
+        if self.is_current(d.song.path()) {
+            self.lyrics_offset = 0.0;
+        }
+        self.say(format!("“{}” has these lyrics from now on", d.song.title));
+        self.find_lyrics()
     }
 
     fn set_offset(&mut self, secs: f32) {
@@ -1237,13 +1958,19 @@ impl App {
 
     // ── Songs by path ────────────────────────────────────────────────────────
 
-    fn songs(&self, paths: &[PathBuf]) -> Vec<SongRef> {
-        paths.iter().filter_map(|p| self.song(p).cloned()).collect()
+    pub fn songs(&self, paths: &[PathBuf]) -> Vec<SongRef> {
+        paths.iter().filter_map(|p| self.song(p).cloned().or_else(|| self.guest(p))).collect()
     }
 
     fn go(&mut self, page: Page) -> Task<Message> {
         self.menu = None;
         self.now_open = false;
+        // An artist of whom the library has nothing: YouTube has.
+        if let Page::Artist(name) = &page {
+            if self.scanned && !self.library.iter().any(|s| same_name(artist_of(s), name)) {
+                return self.update(Message::MoreFrom(name.clone()));
+            }
+        }
         let video = self.sync_video();
         if page == self.page {
             return video;
@@ -1266,14 +1993,67 @@ impl App {
             self.query.clear();
         }
         self.refresh();
-        let top = self.to_the_top();
+        self.count_listening();
+        if self.cfg.start_page == "last" {
+            self.save_state();
+        }
+        let top = Task::batch([self.to_the_top(), self.ask_for_releases()]);
         if let Page::Settings(section) = self.page {
             self.section = section;
             if self.fonts.is_empty() {
                 return Task::batch([top, Task::perform(installed_fonts(), Message::Fonts)]);
             }
+            if section == Section::Sound {
+                return Task::batch([top, find_outputs()]);
+            }
+            if section == Section::Phone {
+                return Task::batch([top, self.find_phone_links()]);
+            }
         }
         top
+    }
+
+    /// Asks the catalogue about the artist or release of this page.
+    fn ask_for_releases(&mut self) -> Task<Message> {
+        match self.page.clone() {
+            Page::Releases(artist) if self.releases.of != artist || self.releases.error.is_some() => {
+                self.releases = Releases { of: artist.clone(), asking: true, ..Releases::default() };
+                let songs = self.songs_of(&Page::Artist(artist.clone()));
+                Task::perform(releases::of(artist.clone(), songs), move |found| Message::ReleasesFound(artist.clone(), found))
+            }
+            Page::Release(r) if self.opened.id != r.id || self.opened.error.is_some() => {
+                let id = r.id;
+                self.opened = Opened { id, asking: r.is_out(), ..Opened::default() };
+                if !r.is_out() {
+                    return Task::none();
+                }
+                Task::perform(releases::songs(*r, self.library.clone()), move |found| Message::ReleaseSongs(id, found))
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// What the library's artists brought out lately.
+    fn find_new_releases(&self) -> Task<Message> {
+        const MOST: usize = 60;
+        if !self.cfg.look_up || self.library.is_empty() {
+            return Task::none();
+        }
+        let mut of: HashMap<&str, Vec<SongRef>> = HashMap::new();
+        for s in self.library.iter().filter(|s| !s.artist.is_empty() && s.artist != crate::locale::get().unknown) {
+            of.entry(&s.artist).or_default().push(s.clone());
+        }
+        // Those that are heard most, if they are many.
+        let mut artists: Vec<(String, Vec<SongRef>)> = of.into_iter().filter(|(name, _)| !is_unwanted_artist(name)).map(|(name, songs)| (name.to_string(), songs)).collect();
+        artists.sort_by_cached_key(|(name, songs)| (std::cmp::Reverse(songs.iter().map(|s| self.play_count(s.path())).sum::<u32>() + songs.len() as u32), name.clone()));
+        artists.truncate(MOST);
+        Task::perform(releases::new_ones(artists, self.library.clone()), Message::NewReleases)
+    }
+
+    fn mark_own_releases(&mut self) {
+        for (r, own) in &mut self.releases.all {
+            *own = r.is_in(&self.library);
+        }
     }
 
     fn to_the_top(&mut self) -> Task<Message> {
@@ -1287,6 +2067,9 @@ impl App {
             return self.update(Message::PlayFrom(self.page.clone(), Some(path)));
         }
         self.last_click = Some((path.clone(), Instant::now()));
+        if self.cfg.click_plays && !self.modifiers.command() && !self.modifiers.shift() {
+            return self.update(Message::PlayFrom(self.page.clone(), Some(path)));
+        }
         if self.modifiers.command() {
             match self.selected.iter().position(|p| *p == path) {
                 Some(i) => {
@@ -1333,47 +2116,96 @@ impl App {
 
     // ── Playlist imports ─────────────────────────────────────────────────────
 
-    /// Makes a playlist named after `stem` (never replacing one) from `rows`:
-    /// songs already in the library are added now, the rest are downloaded
-    /// one by one from `link(row)` and added when all are done.
-    fn begin_import(&mut self, stem: String, rows: Vec<crate::playlist_io::Row>, link: impl Fn(&crate::playlist_io::Row) -> String) -> Task<Message> {
-        if self.import_job.is_some() {
-            self.say("An import is already running");
-            return Task::none();
-        }
+    /// Makes a playlist named after `stem` (never replacing one) from `rows`.
+    /// Songs the library doesn't have are downloaded one by one from
+    /// `link(row)`, if it is known which videos they are.
+    fn begin_import(&mut self, stem: String, rows: Vec<playlist_io::Row>, link: impl Fn(&playlist_io::Row) -> String) -> Task<Message> {
         let existing: HashSet<String> = persist::playlist_names().into_iter().collect();
         let name = (1..).map(|n| if n == 1 { stem.clone() } else { format!("{stem} ({n})") }).find(|n| !existing.contains(n)).unwrap_or(stem);
         let have: HashSet<&str> = self.library.iter().filter_map(|s| s.track.yt_id.as_deref()).collect();
         let mut queued = HashSet::new();
         let pending: VecDeque<String> =
             rows.iter().filter(|r| !r.id.is_empty() && !have.contains(r.id.as_str()) && queued.insert(r.id.clone())).map(&link).collect();
-        let paths = self.import_paths(&rows);
-        let found = paths.len();
-        persist::write(|db| db.playlists.insert(name.clone(), paths));
-        if pending.is_empty() {
-            self.say(format!("Imported “{name}” ({found} songs)"));
+        let (found, missing) = playlist_io::make(&name, rows, &self.library);
+        if pending.is_empty() || self.import_job.is_some() {
+            let songs = count(found, "song", "songs");
+            self.say(match missing {
+                0 => format!("“{name}” is here, with {songs}"),
+                _ => format!("“{name}” is here, with {songs}. {missing} more aren't in your music yet: see below"),
+            });
             return self.go(Page::Playlist(name));
         }
         let total = pending.len();
-        self.import_job = Some(ImportJob { name, rows, pending, total, done: 0, failed: 0 });
+        self.import_job = Some(ImportJob { name, pending, total, done: 0, failed: 0, why: String::new() });
         Task::done(Message::ImportNext)
     }
 
-    /// A playlist file's songs, in file order: matched by YouTube id, or by
-    /// title and artist for songs that didn't come from YouTube.
-    fn import_paths(&self, rows: &[crate::playlist_io::Row]) -> Vec<PathBuf> {
-        rows.iter()
-            .filter_map(|r| {
-                self.library.iter().map(|s| &s.track).find(|t| {
-                    if r.id.is_empty() {
-                        t.title.eq_ignore_ascii_case(&r.title) && t.artist.eq_ignore_ascii_case(&r.artist)
-                    } else {
-                        t.yt_id.as_deref() == Some(r.id.as_str())
-                    }
-                })
-            })
-            .map(|t| t.path.clone())
-            .collect()
+    // ── Dragging ─────────────────────────────────────────────────────────────
+
+    /// Whether what is being dragged can go to this place, and if it is there
+    /// now, how that shows.
+    pub fn spot(&self, spot: Spot) -> (Option<Spot>, Option<Mark>) {
+        let Some(l) = &self.lifted else { return (None, None) };
+        let side = |down: bool| if down { Mark::Below } else { Mark::Above };
+        let mark = match (&l.what, &spot) {
+            (What::Songs(..), Spot::Playlist(_) | Spot::Liked) => Mark::Whole,
+            (What::Songs(_, Spot::Row(from)), Spot::Row(to)) if from != to && self.can_reorder() => side(from < to),
+            (What::Songs(_, Spot::Queue(from)), Spot::Queue(to)) if from != to && *to > self.queue.pos => side(from < to),
+            (What::Songs(_, Spot::Row(_)), Spot::Queue(to)) if *to > self.queue.pos => Mark::Above,
+            (What::Playlist(from), Spot::Playlist(to)) if from != to => {
+                let names = persist::playlist_names();
+                let at = |n: &String| names.iter().position(|p| p == n);
+                side(at(from) < at(to))
+            }
+            _ => return (None, None),
+        };
+        let here = l.over.as_ref() == Some(&spot);
+        (Some(spot), here.then_some(mark))
+    }
+
+    /// Whether the shown list is in an order that the listener makes.
+    fn can_reorder(&self) -> bool {
+        matches!(self.page, Page::Playlist(_)) && self.sort.is_none() && !self.grouped
+    }
+
+    fn dropped(&mut self, what: What, over: Option<Spot>) -> Task<Message> {
+        match (what, over) {
+            (What::Songs(songs, _), Some(Spot::Playlist(name))) => {
+                let there = persist::get(|db| db.playlists.get(&name).cloned()).unwrap_or_default();
+                let new: Vec<PathBuf> = songs.into_iter().filter(|s| !there.contains(s)).collect();
+                self.say(match new.len() {
+                    0 => format!("It is in “{name}” already"),
+                    n => format!("{} to “{name}”", count(n, "song added", "songs added")),
+                });
+                new.into_iter().for_each(|s| persist::add_to_playlist(name.clone(), s));
+                self.refresh();
+            }
+            (What::Songs(songs, _), Some(Spot::Liked)) => {
+                let new: Vec<PathBuf> = songs.into_iter().filter(|s| !self.is_liked(s)).collect();
+                self.say(if new.is_empty() { "You like it already".into() } else { count(new.len(), "song liked", "songs liked") });
+                if !new.is_empty() {
+                    return self.update(Message::Like(new));
+                }
+            }
+            (What::Songs(songs, Spot::Row(from)), Some(Spot::Row(to))) => {
+                if let (Page::Playlist(name), Some(there)) = (&self.page, self.list.get(to)) {
+                    persist::move_in_playlist(name, &songs, there.path(), from < to);
+                    self.refresh();
+                }
+            }
+            (What::Songs(_, Spot::Queue(from)), Some(Spot::Queue(to))) => return self.update(Message::QueueMove(from, to)),
+            (What::Songs(songs, _), Some(Spot::Queue(to))) => {
+                let songs = self.songs(&songs);
+                self.queue.insert(to, songs);
+                self.queue_changed();
+            }
+            (What::Playlist(from), Some(Spot::Playlist(to))) => persist::move_playlist(&from, &to),
+            (What::Songs(_, Spot::Row(_)), None) if matches!(self.page, Page::Playlist(_)) && !self.can_reorder() && pointer().x > self.sidebar_space() => {
+                self.say("Songs can be moved when the list isn't sorted: click the arrow next to the column's name away");
+            }
+            _ => {}
+        }
+        Task::none()
     }
 
     /// Loads the large cover of the selected YouTube result, if not shown yet.
@@ -1416,28 +2248,13 @@ impl App {
             Message::SaveState => self.save_state(),
             Message::Mute => self.set_volume(if self.volume > 0.0 { 0.0 } else { self.unmuted }),
             Message::Shuffle => {
-                self.shuffle = !self.shuffle;
-                if self.shuffle {
-                    if !self.queue.is_empty() {
-                        let playing = self.pos;
-                        self.shuffle_rest(Some(playing));
-                    }
-                } else if let Some(order) = self.unshuffled.take() {
-                    // Songs added meanwhile stay, at the end.
-                    let extra: Vec<SongRef> = self.queue.iter().filter(|s| !order.iter().any(|o| o.path() == s.path())).cloned().collect();
-                    let kept = |s: &SongRef| self.queue.iter().any(|q| q.path() == s.path());
-                    let order: Vec<SongRef> = order.into_iter().filter(kept).chain(extra).collect();
-                    self.pos = self.current.as_ref().and_then(|c| order.iter().position(|s| s.path() == c.path())).unwrap_or(0);
-                    self.queue = order;
-                }
-                self.tell(MprisUpdate::Shuffle(self.shuffle));
+                self.queue.set_shuffle(!self.queue.shuffle);
+                self.queue_changed();
+                self.tell(MprisUpdate::Shuffle(self.queue.shuffle));
             }
             Message::CycleRepeat => {
-                self.repeat = match self.repeat {
-                    Repeat::Off => Repeat::All,
-                    Repeat::All => Repeat::One,
-                    Repeat::One => Repeat::Off,
-                };
+                self.queue.repeat = self.queue.repeat.turn();
+                self.queue_changed();
                 self.tell(MprisUpdate::Loop(self.loop_status()));
             }
             Message::PlayFrom(page, path) => {
@@ -1450,38 +2267,323 @@ impl App {
                 let songs = self.songs_of(&page);
                 return self.play_list(songs, None, true);
             }
-            Message::PlayNext(paths) => {
+            Message::PlayNext(paths) => return self.enqueue(self.songs(&paths), true),
+            Message::Enqueue(paths) => return self.enqueue(self.songs(&paths), false),
+            Message::PlayGuest(song) => {
                 self.menu = None;
-                let songs = self.songs(&paths);
-                if self.current.is_none() {
-                    return self.play_list(songs, None, false);
+                if self.is_playing() && !stream::is_here(song.path()) {
+                    self.say(format!("“{}” starts in a few seconds", song.title));
+                    self.fetching.retain(|_, handle| handle.is_some());
+                    self.coming = Some(song.clone());
+                    return self.fetch(song);
                 }
-                let at = (self.pos + 1).min(self.queue.len());
-                self.say(count(songs.len(), "song plays next", "songs play next"));
-                self.queue.splice(at..at, songs);
+                // One of the new songs on the home page: the others follow.
+                let from = song.path().to_path_buf();
+                // The same with the songs of a release.
+                let shown: &[SongRef] = match self.page {
+                    Page::Home => &self.discover,
+                    Page::Release(_) => &self.opened.songs,
+                    _ => &[],
+                };
+                let songs = if shown.iter().any(|s| s.path() == from) { shown.to_vec() } else { vec![song] };
+                return self.play_list(songs, Some(&from), false);
             }
-            Message::Enqueue(paths) => {
+            Message::ReleasesFound(of, found) => {
+                if self.releases.of == of {
+                    self.releases.asking = false;
+                    match found {
+                        Ok(all) => self.releases.all = all.into_iter().map(|r| (r, false)).collect(),
+                        Err(e) => self.releases.error = Some(e),
+                    }
+                    self.mark_own_releases();
+                }
+            }
+            Message::ReleaseSongs(id, found) => {
+                if self.opened.id != id {
+                    return Task::none();
+                }
+                self.opened.asking = false;
+                match found {
+                    Ok(songs) => self.opened.songs = songs,
+                    Err(e) => self.opened.error = Some(e),
+                }
+                if std::mem::take(&mut self.opened.play) {
+                    return self.play_list(self.opened.songs.clone(), None, false);
+                }
+            }
+            Message::ReleaseKind(albums) => {
+                self.releases.albums = albums;
+                return self.to_the_top();
+            }
+            Message::PlayRelease(r) => {
+                let id = r.id;
+                let go = self.go(Page::Release(r));
+                if self.opened.id == id && self.opened.asking {
+                    self.opened.play = true;
+                    return go;
+                }
+                return Task::batch([go, self.play_list(self.opened.songs.clone(), None, false)]);
+            }
+            Message::NewReleases(new) => self.new_releases = new,
+            Message::Fetched(path, result) => {
+                let awaited = self.waiting && self.queue.current().is_some_and(|s| s.path() == path);
+                self.fetching.insert(path.clone(), None);
+                match result {
+                    Ok(()) => {
+                        self.fetching.remove(&path);
+                        self.thumbs.retain(|(p, _), picture| *p != path || picture.is_some());
+                        if let Some(song) = self.coming.take_if(|s| s.path() == path) {
+                            return self.update(Message::PlayGuest(song));
+                        }
+                        if awaited {
+                            return self.start(self.queue.pos);
+                        }
+                    }
+                    Err(e) if self.coming.take_if(|s| s.path() == path).is_some() => self.say(format!("It can't be played: {e}")),
+                    Err(e) if awaited => return self.update(Message::Audio(AudioEvent::Failed(e))),
+                    // It is tried again when its turn comes.
+                    Err(_) => {}
+                }
+            }
+            Message::Keep(path, like) => {
                 self.menu = None;
-                let songs = self.songs(&paths);
-                if self.current.is_none() {
-                    return self.play_list(songs, None, false);
+                let Some(id) = stream::id_of(&path).map(str::to_string) else { return Task::none() };
+                if let Some(own) = self.own(&path).map(|s| s.path().to_path_buf()) {
+                    return if like { self.update(Message::Like(vec![own])) } else { Task::none() };
                 }
-                self.say(count(songs.len(), "song added to the queue", "songs added to the queue"));
-                self.queue.extend(songs);
+                if self.keeping.insert(path.clone()) {
+                    let title = self.guest(&path).map(|s| s.title.clone()).unwrap_or_default();
+                    self.say(format!("Adding “{title}” to your music…"));
+                    let link = format!("https://www.youtube.com/watch?v={id}");
+                    return Task::perform(async move { crate::youtube::download(&link).await }, move |r| Message::Kept(path.clone(), like, r));
+                }
             }
-            Message::QueueJump(i) => return self.start(i),
-            Message::QueueRemove(i) => {
-                if i != self.pos && i < self.queue.len() {
-                    self.queue.remove(i);
-                    if i < self.pos {
-                        self.pos -= 1;
+            Message::Kept(path, like, result) => {
+                self.keeping.remove(&path);
+                let title = self.guest(&path).map(|s| s.title.clone()).unwrap_or_default();
+                match result {
+                    Ok(own) => {
+                        if let Some(own) = own.filter(|_| like) {
+                            persist::write(|db| db.favorites.insert(own.clone()));
+                            self.liked.insert(own);
+                        }
+                        self.say(format!("“{title}” is in your music now"));
+                        return self.scan();
+                    }
+                    Err(e) => self.say(format!("Couldn't add “{title}”: {e}")),
+                }
+            }
+            Message::Radio(path) => {
+                self.menu = None;
+                if let Some(song) = self.songs(&[path]).pop() {
+                    self.say(format!("Looking for songs that go with “{}”…", song.title));
+                    return Task::perform(stream::radio(song, self.library.clone()), |r| Message::RadioFound(r, true));
+                }
+            }
+            Message::RadioFound(Ok(mut songs), now) => {
+                if now && !songs.first().is_some_and(|s| self.is_current(s.path()) && self.is_playing()) {
+                    let first = songs.first().map(|s| s.path().to_path_buf());
+                    return self.play_list(songs, first.as_deref(), false);
+                }
+                // The song goes on, others follow.
+                if now {
+                    self.queue.clear_rest();
+                }
+                songs.retain(|s| !is_unwanted(s) && !self.queue.songs.iter().any(|q| q.path() == s.path()));
+                self.say(format!("{} up next", count(songs.len(), "song", "songs")));
+                self.queue.add(songs);
+                self.queue_changed();
+            }
+            Message::RadioFound(Err(e), now) => {
+                if now {
+                    self.say(format!("Couldn't find any: {e}"));
+                }
+            }
+            Message::Discover(anew) => {
+                if !self.cfg.discover || self.discovering || self.library.is_empty() {
+                    return Task::none();
+                }
+                self.discovering = true;
+                // What is liked or played most, else anything.
+                let mut favourites: Vec<SongRef> = self.library.iter().filter(|s| s.track.yt_id.is_some() && !is_unwanted(s)).cloned().collect();
+                favourites.sort_by_key(|s| std::cmp::Reverse(self.play_count(s.path()) + if self.is_liked(s.path()) { 10 } else { 0 }));
+                favourites.truncate(20);
+                return Task::perform(stream::discover(favourites, self.library.clone(), anew), Message::Discovered);
+            }
+            Message::Discovered(songs) => {
+                self.discovering = false;
+                self.discover = songs.into_iter().filter(|s| !is_unwanted(s)).collect();
+            }
+            Message::Indexed(index) => {
+                if let Some(server) = &self.phone.server {
+                    server.set_index(index.clone());
+                }
+                self.index = index;
+                if self.page == Page::Search {
+                    self.refresh();
+                }
+            }
+            Message::LookOnYoutube => {
+                let query = self.query.trim().to_string();
+                if query.is_empty() || self.found.query == query && self.found.error.is_none() && self.page == Page::Search {
+                    return Task::none();
+                }
+                let look = if self.page == Page::Search { Task::none() } else { self.update(Message::Search(query.clone())) };
+                self.found = Found { query: query.clone(), searching: true, ..Found::default() };
+                let n = self.cfg.yt_search_results;
+                let ask = async move {
+                    let found = if crate::youtube::looks_like_url(&query) { crate::youtube::resolve(&query).await.map(|r| r.items) } else { crate::youtube::search(&query, n).await };
+                    (query, found)
+                };
+                return Task::batch([look, Task::perform(ask, |(query, found)| Message::FromYoutube(query, found))]);
+            }
+            Message::MoreFrom(name) => {
+                let look = self.update(Message::Search(name));
+                return Task::batch([look, self.update(Message::LookOnYoutube)]);
+            }
+            Message::FromYoutube(query, found) => {
+                if query == self.found.query {
+                    self.found.searching = false;
+                    match found {
+                        Ok(found) => {
+                            self.found.songs = stream::songs(&found, &self.library);
+                            let y = crate::ui::views::songs::to_youtube(self);
+                            if self.page == Page::Search && y + 300.0 > self.scroll + crate::ui::views::songs::list_height(self) {
+                                return iced::widget::operation::scroll_to(LIST_ID, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y });
+                            }
+                        }
+                        Err(e) => self.found.error = Some(e),
                     }
                 }
             }
-            Message::QueueClear => self.queue.truncate(self.pos + 1),
+            Message::QueueJump(i) => return self.start(i),
+            Message::QueueRemove(i) => {
+                self.queue.remove(i);
+                self.queue_changed();
+            }
+            Message::QueueClear => {
+                self.queue.clear_rest();
+                self.queue_changed();
+            }
+            Message::QueueMove(from, to) => {
+                self.queue.move_to(from, to);
+                self.queue_changed();
+            }
+            Message::QueueSave => {
+                let (guests, songs): (Vec<PathBuf>, Vec<PathBuf>) = self.queue.songs.iter().map(|s| s.path().to_path_buf()).partition(|p| stream::is_guest(p));
+                if !guests.is_empty() {
+                    self.say(match guests.len() {
+                        1 => "One song from YouTube isn't in your music and stays out of it".into(),
+                        n => format!("{n} songs from YouTube aren't in your music and stay out of it"),
+                    });
+                }
+                return self.update(Message::AskNew(songs));
+            }
+            Message::Tick => self.tick(),
+            Message::LookAgain => {
+                self.look_again();
+                if self.import_job.is_none() && self.keeping.is_empty() && !std::mem::replace(&mut self.watching, true) {
+                    let dir = self.cfg.music_path();
+                    return Task::perform(async move { tokio::task::spawn_blocking(move || has_changed(&dir)).await.unwrap_or(false) }, Message::FolderLooked);
+                }
+            }
+            Message::FolderLooked(changed) => {
+                self.watching = false;
+                if changed {
+                    self.noticed = true;
+                    return self.scan();
+                }
+            }
+            Message::Listening(period) => {
+                self.figures.0 = period;
+                self.count_listening();
+            }
+            Message::Share(Shown::Words(path, first, n)) => {
+                self.menu = None;
+                let Some((sheet, song)) = self.book.sheet(&path).zip(self.current.clone().filter(|s| s.path() == path)) else { return Task::none() };
+                let (Lyrics::Synced(all) | Lyrics::Plain(all)) = &sheet.lyrics else { return Task::none() };
+                let more = [self.book.pronunciation(&path), self.book.translation(&path)];
+                // (Between verses there are lines without words.)
+                let lines = (first..all.len()).filter(|i| !all[*i].text.trim().is_empty()).take(n);
+                let lines = lines.map(|i| (all[i].text.clone(), more.iter().filter_map(|m| m.as_ref()?.get(i).filter(|t| !t.trim().is_empty()).cloned()).collect())).collect();
+                let old = match self.dialog.take() {
+                    Some(Dialog::Share(Shown::Words(..), picture)) => picture,
+                    _ => None,
+                };
+                self.dialog = Some(Dialog::Share(Shown::Words(path, first, n), old));
+                let card = move || {
+                    let img = load_cover(song.path()).and_then(|b| image::load_from_memory(&b).ok());
+                    let cover = img.as_ref().map(|i| Handle::from_rgba(128, 128, crate::cover::square_cover(i, 128).into_raw()));
+                    share::words(&share::Words { title: song.title.clone(), artist: song.artist.clone(), cover, backdrop: img.as_ref().map(make_backdrop), lines })
+                };
+                return Task::perform(picture_of(card), Message::Shared);
+            }
+            Message::Share(Shown::Listening) => {
+                self.dialog = Some(Dialog::Share(Shown::Listening, None));
+                let (period, figures) = self.figures.clone();
+                let songs: Vec<PathBuf> = figures.songs.iter().take(share::MOST).map(|t| if stream::is_guest(&t.path) { t.path.with_file_name("small.jpg") } else { t.path.clone() }).collect();
+                let artists: Vec<PathBuf> = figures.artists.iter().take(share::MOST).map(|t| self.group_of(&Page::Artist(t.name.clone())).map_or_else(|| t.path.clone(), |g| g.cover.clone())).collect();
+                let card = move || {
+                    let small = |all: &[PathBuf]| all.iter().map(|p| make_thumb(p, false)).collect();
+                    share::listening(&Share { period, cover: figures.songs.first().and_then(|t| image::load_from_memory(&load_cover(&t.path)?).ok()).map(|img| make_backdrop(&img)), songs: small(&songs), artists: small(&artists), figures })
+                };
+                return Task::perform(picture_of(card), Message::Shared);
+            }
+            Message::Shared(picture) => {
+                if let Some(Dialog::Share(_, shown)) = &mut self.dialog {
+                    if picture.is_some() {
+                        *shown = picture;
+                    } else {
+                        self.dialog = None;
+                        self.say("Couldn't draw the picture");
+                    }
+                }
+            }
+            Message::SaveShared => {
+                let Some(Dialog::Share(shown, Some((_, file)))) = &self.dialog else { return Task::none() };
+                let name = match shown {
+                    Shown::Words(path, ..) => self.song(path).map_or_else(|| "Lyrics".into(), |s| s.title.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], " ")),
+                    Shown::Listening => format!("{} {}", share::title(self.figures.0), chrono::Local::now().format("%Y-%m-%d")),
+                };
+                let (file, name) = (file.clone(), format!("{name}.png"));
+                let save = async move {
+                    let to = rfd::AsyncFileDialog::new().set_file_name(name).add_filter("Picture", &["png"]).save_file().await?;
+                    Some(std::fs::write(to.path(), file.as_slice()).map(|_| to.path().to_path_buf()).map_err(|e| e.to_string()))
+                };
+                return Task::perform(save, Message::SavedShared);
+            }
+            Message::SavedShared(None) => {}
+            Message::SavedShared(Some(Ok(to))) => {
+                self.dialog = None;
+                self.say(format!("Saved in {}", to.display()));
+            }
+            Message::SavedShared(Some(Err(e))) => self.say(format!("Couldn't save it: {e}")),
+            Message::ForgetHistory => {
+                self.dialog = None;
+                crate::history::forget();
+                self.figures.1 = Figures::default();
+            }
+            Message::SetSleep(s) => {
+                self.menu = None;
+                return self.set_sleep(s);
+            }
+            Message::Outputs(all) => self.outputs = all,
+            Message::Sleepy(at) => {
+                if self.sleep == Some(Sleep::At(at)) && self.is_playing() {
+                    self.audio.send(AudioCommand::FadeOut(SLEEPY));
+                } else if self.sleep == Some(Sleep::At(at)) {
+                    self.sleep = None;
+                }
+            }
+            Message::Unwanted(songs, artist, on) => {
+                self.menu = None;
+                return self.set_unwanted(&songs, artist.as_deref(), on);
+            }
 
             // ── Getting around ──
             Message::Go(page) => return self.go(page),
+            // (The last part of that page.)
+            Message::FromElsewhere => return self.go(Page::Settings(Section::Library)).chain(iced::widget::operation::snap_to_end(LIST_ID)),
             Message::Back => {
                 if self.now_open {
                     return self.update(Message::ToggleNowPlaying);
@@ -1530,7 +2632,8 @@ impl App {
                     self.sort = None;
                 }
                 self.refresh();
-                return Task::batch([self.to_the_top(), self.sync_video()]);
+                let index = self.make_index();
+                return Task::batch([self.to_the_top(), self.sync_video(), index]);
             }
             Message::SearchIn(f) => {
                 self.field = f;
@@ -1542,8 +2645,14 @@ impl App {
             }
             Message::Resized(size) => {
                 self.window = size;
+                let is_whole = size.width >= LEAST.width && size.height >= LEAST.height;
+                match &self.mini {
+                    Some(m) if m.leaving && is_whole => self.mini = None,
+                    Some(m) if !m.leaving && !is_whole => self.mini_size = size,
+                    _ => {}
+                }
                 self.save_state();
-                return self.sync_video();
+                return Task::batch([self.sync_video(), self.find_lyrics()]);
             }
             Message::DragStart(d) => self.dragging = Some(d),
             Message::DragTo(x) => {
@@ -1558,6 +2667,42 @@ impl App {
                     None => {}
                 }
             }
+            Message::Lift(what) => {
+                self.menu = None;
+                self.lifted = Some(Lifted {
+                    what: match what {
+                        // All the chosen songs come along.
+                        What::Songs(one, from @ Spot::Row(_)) if one.iter().all(|p| self.selected.contains(p)) => {
+                            What::Songs(self.list.iter().map(|s| s.path().to_path_buf()).filter(|p| self.selected.contains(p)).collect(), from)
+                        }
+                        what => what,
+                    },
+                    over: None,
+                });
+            }
+            Message::Over(spot) => {
+                if let Some(l) = &mut self.lifted {
+                    l.over = Some(spot);
+                }
+            }
+            Message::NotOver(spot) => {
+                if let Some(l) = self.lifted.as_mut().filter(|l| l.over.as_ref() == Some(&spot)) {
+                    l.over = None;
+                }
+            }
+            Message::Edge => {
+                const NEAR: f32 = 56.0;
+                let (at, top, bottom) = (pointer(), 56.0 + NEAR, self.window.height - 100.0 - NEAR);
+                let by = (at.y - top).min(0.0) + (at.y - bottom).max(0.0);
+                if by != 0.0 && at.x > self.sidebar_space() && self.page.is_list() {
+                    return iced::widget::operation::scroll_by(LIST_ID, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: by.clamp(-NEAR, NEAR) * 0.3 });
+                }
+            }
+            Message::DragEnd if self.lifted.is_some() => {
+                if let Some(Lifted { what, over }) = self.lifted.take() {
+                    return self.dropped(what, over);
+                }
+            }
             Message::DragEnd => {
                 self.dragging = None;
                 self.save_state();
@@ -1568,8 +2713,23 @@ impl App {
                 self.modifiers = mods;
                 return self.key(key, mods);
             }
+            Message::Mini if self.mini.is_some() => return self.grow(),
+            Message::Mini => {
+                let leave = if self.fullscreen { self.set_fullscreen(false) } else { Task::none() };
+                return leave.chain(window::latest().and_then(window::is_maximized).map(Message::Shrink));
+            }
+            Message::Shrink(maximized) => return self.shrink(maximized),
+            Message::MiniLyrics => {
+                self.mini_size = if mini::has_lyrics(self.window) { mini::LOW } else { mini::TALL };
+                let to = self.mini_size;
+                return window::latest().and_then(move |id| window::resize(id, to));
+            }
+            Message::MiniMove => return window::latest().and_then(window::drag),
+            Message::MiniResize => return window::latest().and_then(|id| window::drag_resize(id, window::Direction::SouthEast)),
             Message::Escape => {
-                if self.menu.take().is_some() {
+                if self.mini.is_some() {
+                    return self.grow();
+                } else if self.menu.take().is_some() {
                 } else if self.dialog.take().is_some() {
                 } else if self.fullscreen {
                     return self.set_fullscreen(false);
@@ -1596,18 +2756,30 @@ impl App {
                     }
                     m => m,
                 };
-                self.menu = Some((menu, *POINTER.lock().unwrap()));
+                if let Menu::Color(which) = menu {
+                    self.picking = theme::to_hsv(which.color(&self.cfg));
+                }
+                let look = if menu == Menu::Sound { find_outputs() } else { Task::none() };
+                self.menu = Some((menu, pointer()));
+                return look;
             }
             Message::CloseMenu => self.menu = None,
             Message::OpenDialog(d) => {
                 self.menu = None;
+                // (A suggested name is there to be typed over.)
+                let named = matches!(d, Dialog::Playlist(_));
                 self.dialog = Some(d);
-                return iced::widget::operation::focus(DIALOG_ID);
+                let focus = iced::widget::operation::focus(DIALOG_ID);
+                return if named { Task::batch([focus, iced::widget::operation::select_all(DIALOG_ID)]) } else { focus };
             }
             Message::CloseDialog => self.dialog = None,
 
             // ── Library ──
             Message::Scanned(tracks) => {
+                let new = tracks.len().saturating_sub(self.library.len());
+                if std::mem::take(&mut self.noticed) && new > 0 {
+                    self.say(format!("{} in your music folder", count(new, "new song", "new songs")));
+                }
                 let page = self.set_library(tracks);
                 return Task::batch([page, self.survey(), self.look_up_albums()]);
             }
@@ -1631,6 +2803,10 @@ impl App {
             Message::SelectAll => self.selected = self.list.iter().map(|s| s.path().to_path_buf()).collect(),
             Message::Like(paths) => {
                 self.menu = None;
+                // One from YouTube is added to the library for it.
+                if let Some(guest) = paths.iter().find(|p| stream::is_guest(p)) {
+                    return self.update(Message::Keep(guest.clone(), true));
+                }
                 // Several at once: like them all unless all are liked.
                 let on = !paths.iter().all(|p| self.is_liked(p));
                 persist::write(|db| {
@@ -1701,12 +2877,12 @@ impl App {
             Message::OpenFolder(path) => {
                 self.menu = None;
                 if let Some(dir) = path.parent() {
-                    spawn_detached(std::process::Command::new("xdg-open").arg(dir));
+                    crate::system::open(dir);
                 }
             }
             Message::CopyLink(link) => {
                 self.menu = None;
-                self.say("Link copied");
+                self.say(if link.contains("://") { "Link copied" } else { "Copied" });
                 return iced::clipboard::write(link);
             }
             Message::AskDelete(paths) => {
@@ -1743,8 +2919,21 @@ impl App {
             }
             Message::EveryHour => {
                 crate::deleted::purge_expired();
+                if self.cfg.mixes {
+                    self.mixes = crate::mixes::of(&self.library);
+                }
                 self.asked.clear();
-                return self.look_up_albums();
+                return Task::batch([self.look_up_albums(), self.find_new_releases(), self.look_for_newer()]);
+            }
+            Message::Newer(n) => self.newer = n.filter(|n| persist::get(|db| db.seen_version != n.version)),
+            Message::OpenLink(link) => _ = crate::system::open(link),
+            Message::HideNewer(look) => {
+                if let Some(n) = self.newer.take() {
+                    if look {
+                        crate::system::open(&n.link);
+                    }
+                    persist::write(|db| db.seen_version = n.version);
+                }
             }
             Message::PictureWanted(picture) => {
                 if !picture.is_due() || !self.asked.insert(picture.clone()) {
@@ -1766,6 +2955,13 @@ impl App {
                 });
                 self.regroup();
             }
+            Message::PickPicture(page) => {
+                self.menu = None;
+                return Task::perform(ask_for_image(), move |path| Message::PickedPicture(page.clone(), path));
+            }
+            Message::PickedPicture(_, None) => {}
+            Message::PickedPicture(page, Some(path)) => return self.own_picture(page, Some(path)),
+            Message::UsualPicture(page) => return self.own_picture(page, None),
             Message::ThumbWanted(path, large) => {
                 let key = (path.clone(), large);
                 if self.thumbs.contains_key(&key) {
@@ -1785,7 +2981,7 @@ impl App {
                     async move {
                         static A_FEW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
                         let _turn = A_FEW.acquire().await;
-                        let p = path.clone();
+                        let p = if stream::is_guest(&path) { stream::picture(&path, large).await.unwrap_or_default() } else { path.clone() };
                         (path, tokio::task::spawn_blocking(move || make_thumb(&p, large)).await.ok().flatten())
                     },
                     move |(path, handle)| Message::ThumbReady(path, large, handle),
@@ -1818,6 +3014,11 @@ impl App {
                     [one] => self.song(one).map(|s| s.title.clone()).unwrap_or_default(),
                     _ => String::new(),
                 };
+                return self.update(Message::OpenDialog(Dialog::Playlist(PlaylistDialog::New { name, songs })));
+            }
+            Message::KeepMix(name) => {
+                self.menu = None;
+                let songs = self.songs_of(&Page::Mix(name.clone())).iter().map(|s| s.path().to_path_buf()).collect();
                 return self.update(Message::OpenDialog(Dialog::Playlist(PlaylistDialog::New { name, songs })));
             }
             Message::AskAdd(songs) => {
@@ -1855,25 +3056,12 @@ impl App {
                         if name.is_empty() || (name != old && taken(&name)) {
                             return Task::none();
                         }
-                        persist::rename_playlist(old.clone(), name.clone());
-                        for p in self.back.iter_mut().chain(&mut self.forward).chain([&mut self.page]) {
-                            if *p == Page::Playlist(old.clone()) {
-                                *p = Page::Playlist(name.clone());
-                            }
-                        }
+                        self.rename_playlist(old, name);
                         self.dialog = None;
-                        self.refresh();
                     }
                     PlaylistDialog::Delete { name } => {
                         self.dialog = None;
-                        persist::delete_playlist(name.clone());
-                        self.back.retain(|p| *p != Page::Playlist(name.clone()));
-                        self.forward.retain(|p| *p != Page::Playlist(name.clone()));
-                        self.say(format!("Deleted the playlist “{name}”"));
-                        if self.page == Page::Playlist(name) {
-                            self.page = self.back.pop().unwrap_or(Page::Home);
-                            return self.arrived();
-                        }
+                        return self.delete_playlist(name);
                     }
                     PlaylistDialog::Add { .. } => {}
                 }
@@ -1899,7 +3087,7 @@ impl App {
             Message::Export(name) => {
                 self.menu = None;
                 let songs = self.songs_of(&Page::Playlist(name.clone()));
-                let csv = crate::playlist_io::to_csv(songs.iter().map(|s| &s.track));
+                let csv = playlist_io::to_csv(songs.iter().map(|s| &s.track));
                 return Task::perform(
                     async move {
                         let picked = rfd::AsyncFileDialog::new().set_file_name(format!("{name}.csv")).add_filter("Playlist (CSV)", &["csv"]).save_file().await;
@@ -1920,26 +3108,19 @@ impl App {
             Message::Import => {
                 self.menu = None;
                 return Task::perform(
-                    async { rfd::AsyncFileDialog::new().add_filter("Playlist (CSV)", &["csv", "txt"]).pick_file().await.map(|h| h.path().to_path_buf()) },
+                    async { rfd::AsyncFileDialog::new().add_filter("Playlists", &["csv", "tsv", "txt", "json", "xml", "m3u", "m3u8"]).pick_files().await.unwrap_or_default().iter().map(|h| h.path().to_path_buf()).collect() },
                     Message::ImportFrom,
                 );
             }
-            Message::ImportFrom(path) => {
-                let Some(path) = path else { return Task::none() };
-                let rows = match std::fs::read_to_string(&path) {
-                    Ok(text) => crate::playlist_io::parse_csv(&text),
-                    Err(e) => {
-                        self.say(format!("Couldn't read that file: {e}"));
-                        return Task::none();
+            Message::ImportFrom(paths) => {
+                let mut all = Vec::new();
+                for path in paths {
+                    match playlist_io::open(&path) {
+                        Ok(lists) => all.extend(lists.into_iter().map(|l| self.begin_import(l.name, l.rows, |r| crate::youtube::link(&r.id)))),
+                        Err(e) => self.say(e),
                     }
-                };
-                if rows.is_empty() {
-                    self.say("No songs in that file");
-                    return Task::none();
                 }
-                // Named after the file, never replacing an existing playlist.
-                let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Imported".into());
-                return self.begin_import(stem, rows, |r| format!("https://www.youtube.com/watch?v={}", r.id));
+                return Task::batch(all);
             }
             Message::ImportNext => {
                 let Some(job) = self.import_job.as_mut() else { return Task::none() };
@@ -1956,24 +3137,63 @@ impl App {
                 if let Some(job) = self.import_job.as_mut() {
                     match result {
                         Ok(_) => job.done += 1,
+                        // The others wait in the playlist.
+                        Err(e) if crate::youtube::is_shut(&e) => {
+                            job.failed += 1 + job.pending.len();
+                            job.pending.clear();
+                            job.why = format!(": {e}");
+                        }
                         Err(_) => job.failed += 1,
                     }
                 }
                 return Task::done(Message::ImportNext);
             }
             Message::ImportScanned(tracks) => {
+                // (This puts the new songs into the playlist.)
                 let survey = self.update(Message::Scanned(tracks));
                 if let Some(job) = self.import_job.take() {
-                    let paths = self.import_paths(&job.rows);
-                    let n = paths.len();
-                    persist::write(|db| db.playlists.insert(job.name.clone(), paths));
+                    let n = count(self.songs_of(&Page::Playlist(job.name.clone())).len(), "song", "songs");
                     self.say(match job.failed {
-                        0 => format!("Imported “{}” ({n} songs)", job.name),
-                        f => format!("Imported “{}” ({n} songs; {f} couldn't be downloaded)", job.name),
+                        0 => format!("Imported “{}” ({n})", job.name),
+                        f => format!("Imported “{}” ({n}; {f} couldn't be downloaded{})", job.name, job.why),
                     });
-                    self.refresh();
                 }
                 return survey;
+            }
+            Message::Wanted(row, deed) => {
+                let Page::Playlist(name) = self.page.clone() else { return Task::none() };
+                match (deed, stream::of_row(&row)) {
+                    (Deed::Forget, _) => {
+                        playlist_io::forget(&name, &row);
+                        self.refresh();
+                    }
+                    (Deed::Play, Some(song)) => return self.update(Message::PlayGuest(song)),
+                    (Deed::Keep, Some(song)) => return self.update(Message::Keep(song.path().to_path_buf(), false)),
+                    (_, None) if !self.looking.contains(&row) => {
+                        self.looking.push(row.clone());
+                        return Task::perform(stream::find(row.clone()), move |found| Message::WantedFound(name.clone(), row.clone(), deed, found));
+                    }
+                    _ => {}
+                }
+            }
+            Message::WantedFound(name, row, deed, found) => {
+                self.looking.retain(|r| *r != row);
+                let found = match found {
+                    Ok(found) => found,
+                    Err(e) => {
+                        self.say(format!("“{}”: {e}", row.title));
+                        return Task::none();
+                    }
+                };
+                playlist_io::found(&name, &row, &found);
+                // It may have another name in the library.
+                if playlist_io::fill(&self.library) > 0 {
+                    self.say(format!("“{}” was in your music already", row.title));
+                    self.refresh();
+                    return Task::none();
+                }
+                self.refresh();
+                return self.update(Message::Wanted(found, deed));
             }
             Message::SendToBot(name) => {
                 self.menu = None;
@@ -1991,7 +3211,7 @@ impl App {
             Message::GetFromBot => {
                 self.menu = None;
                 match crate::bot_exchange::read_queue(&config::expand_tilde(&self.cfg.bot_data_dir)) {
-                    Ok((name, rows)) if !rows.is_empty() => return self.begin_import(name, rows, |r| format!("https://www.youtube.com/watch?v={}", r.id)),
+                    Ok((name, rows)) if !rows.is_empty() => return self.begin_import(name, rows, |r| crate::youtube::link(&r.id)),
                     Ok(_) => self.say("The Discord bot's queue is empty"),
                     Err(e) => self.say(e),
                 }
@@ -2034,9 +3254,12 @@ impl App {
             }
             Message::TagSearchCover => {
                 if let Some(Dialog::Tags(d)) = &self.dialog {
-                    let q = url_encode(&format!("{} {} album art", d.values[&Tag::Artist], d.values[&Tag::Album]));
-                    spawn_detached(std::process::Command::new("xdg-open").arg(format!("https://www.google.com/search?q={q}&tbm=isch")));
+                    let q = crate::system::url_encode(&format!("{} {} album art", d.values[&Tag::Artist], d.values[&Tag::Album]));
+                    crate::system::open(format!("https://www.google.com/search?q={q}&tbm=isch"));
                 }
+            }
+            Message::TagPickCover => {
+                return Task::future(ask_for_image()).and_then(|path| Task::done(Message::TagValue(Tag::Cover, path.to_string_lossy().into())));
             }
             Message::TagSave => match self.dialog.take() {
                 Some(Dialog::Tags(d)) if !d.changed.is_empty() => return self.save_tags(d),
@@ -2047,17 +3270,27 @@ impl App {
             Message::OpenYoutube => {
                 self.menu = None;
                 self.dialog = Some(Dialog::Youtube(YtSearch { query: self.query.clone(), ..YtSearch::default() }));
-                // Checked in the background: the first time takes a moment.
-                return Task::batch([
-                    iced::widget::operation::focus(DIALOG_ID),
-                    Task::perform(
-                        async { tokio::task::spawn_blocking(|| crate::youtube::preflight(&config::get())).await.ok().flatten() },
-                        Message::YtChecked,
-                    ),
-                ]);
+                return iced::widget::operation::focus(DIALOG_ID);
             }
-            m @ (Message::YtChecked(_)
-            | Message::YtQuery(_)
+            Message::GetTools if !self.tools.getting => {
+                (self.tools.getting, self.tools.error) = (true, None);
+                return Task::perform(crate::tools::fetch(), Message::ToolsHere);
+            }
+            Message::GetTools => {}
+            Message::ToolsHere(done) => {
+                self.tools = Tools { missing: crate::tools::missing(), getting: false, error: done.err() };
+                if self.tools.error.is_none() {
+                    self.say("Ready: songs from YouTube work now");
+                    if matches!(self.dialog, Some(Dialog::Youtube(_))) {
+                        return iced::widget::operation::focus(DIALOG_ID);
+                    }
+                    if self.page == Page::Search {
+                        self.found = Found::default();
+                        return self.update(Message::LookOnYoutube);
+                    }
+                }
+            }
+            m @ (Message::YtQuery(_)
             | Message::YtSubmit
             | Message::YtResolved(_)
             | Message::YtSearched(_)
@@ -2073,19 +3306,71 @@ impl App {
                 self.book.finish(done);
                 return self.find_lyrics();
             }
-            Message::LyricsSyncLine(line) => {
+            Message::LyricsSyncLine(line, heard) => {
+                self.menu = None;
                 // Delay everything so that this line starts now. Fixes lyrics
                 // timed for a cut without the music video's intro.
-                self.set_offset((self.clock.position().as_secs_f64() - line.as_secs_f64()) as f32);
+                self.set_offset((heard.as_secs_f64() - line.as_secs_f64()) as f32);
             }
             Message::LyricsNudge(d) => self.set_offset(self.lyrics_offset + d),
             Message::LyricsReset => self.set_offset(0.0),
             Message::LyricsReload => {
                 self.menu = None;
-                if let Some(s) = &self.current {
+                // (The dialog's song need not be the playing one any more.)
+                let song = match &self.dialog {
+                    Some(Dialog::Lyrics(d)) => Some(d.song.clone()),
+                    _ => self.current.clone(),
+                };
+                self.dialog = None;
+                if let Some(s) = song {
+                    lyrics::look_again(s.path());
                     self.book.forget(s.path());
                 }
                 return self.find_lyrics();
+            }
+            Message::OtherLyrics => {
+                self.menu = None;
+                let Some(song) = self.current.clone() else { return Task::none() };
+                let query = lyrics::search_words(&Query::from(&song.track));
+                self.dialog = Some(Dialog::Lyrics(OtherLyrics { song, query, asked: String::new(), found: Some(Ok(Vec::new())) }));
+                let look = if self.cfg.lyrics_online { self.update(Message::LyricsSearch) } else { Task::none() };
+                return Task::batch([iced::widget::operation::focus(DIALOG_ID), look]);
+            }
+            Message::LyricsQuery(words) => {
+                if let Some(Dialog::Lyrics(d)) = &mut self.dialog {
+                    d.query = words;
+                }
+            }
+            Message::LyricsSearch => {
+                let Some(Dialog::Lyrics(d)) = &mut self.dialog else { return Task::none() };
+                if d.query.trim().is_empty() {
+                    return Task::none();
+                }
+                (d.found, d.asked) = (None, d.query.clone());
+                let (words, q) = (d.query.clone(), Query::from(&d.song.track));
+                return Task::perform(async move { (words.clone(), lyrics::offers_for(q, words).await) }, |(words, found)| Message::LyricsFound(words, found));
+            }
+            Message::LyricsFound(words, found) => {
+                if let Some(Dialog::Lyrics(d)) = &mut self.dialog {
+                    if d.asked == words {
+                        d.found = Some(found);
+                    }
+                }
+            }
+            Message::LyricsChoose(i) => {
+                let Some(Dialog::Lyrics(d)) = &self.dialog else { return Task::none() };
+                let Some(Ok(offers)) = &d.found else { return Task::none() };
+                let Some(offer) = offers.get(i) else { return Task::none() };
+                lyrics::choose(d.song.path(), offer);
+                return self.took_lyrics();
+            }
+            Message::LyricsPaste => return iced::clipboard::read().map(Message::LyricsPasted),
+            Message::LyricsPasted(text) => {
+                let Some(Dialog::Lyrics(d)) = &self.dialog else { return Task::none() };
+                if text.is_some_and(|t| lyrics::choose_text(d.song.path(), &t)) {
+                    return self.took_lyrics();
+                }
+                self.say("There are no lyrics in the clipboard. Copy the whole text first.");
             }
             Message::RemoveLanguage(lang) => crate::lang::remove_download(lang),
 
@@ -2098,7 +3383,7 @@ impl App {
                 self.video_on = on;
                 self.now_open = self.now_open || on;
                 if on && matches!(self.video, VideoState::Failed(_)) {
-                    self.video = VideoState::Idle; // asked for again: try again
+                    (self.video, self.video_retries) = (VideoState::Idle, 0); // asked for again: try again
                 }
                 return self.sync_video();
             }
@@ -2119,7 +3404,7 @@ impl App {
                 };
                 let show = self.sync_video();
                 // Have the next song's links at hand, so its video starts at once.
-                let next = self.queue.get(self.pos + 1).and_then(|s| s.track.yt_id.clone());
+                let next = self.queue.songs.get(self.queue.pos + 1).and_then(|s| s.track.yt_id.clone());
                 let ahead = match next.filter(|_| self.video_on) {
                     Some(id) => Task::perform(async move { video::info(&id).await.map(|_| ()) }, |_| Message::Loaded),
                     None => Task::none(),
@@ -2127,12 +3412,15 @@ impl App {
                 return Task::batch([show, ahead]);
             }
             Message::VideoFailed(e) => {
+                eprintln!("video: {e}");
                 // Links go stale; new ones usually work.
-                if let (false, Some(id)) = (self.video_retry, self.current.as_ref().and_then(|s| s.track.yt_id.clone())) {
-                    self.video_retry = true;
+                if let Some(id) = self.current.as_ref().and_then(|s| s.track.yt_id.clone()) {
                     video::forget(&id);
-                    self.video = VideoState::Loading;
-                    return look_up_video(id);
+                    self.video_retries += 1;
+                    if self.video_retries < video::TRIES {
+                        self.video = VideoState::Loading;
+                        return look_up_video(id);
+                    }
                 }
                 self.video = VideoState::Failed(e);
             }
@@ -2163,22 +3451,98 @@ impl App {
                 return Task::perform(async { rfd::AsyncFileDialog::new().pick_folder().await.map(|h| h.path().to_path_buf()) }, Message::PickedFolder)
             }
             Message::PickedFolder(Some(p)) => return self.set(Set::MusicDir(p.to_string_lossy().into())),
+            Message::Backup => {
+                let name = format!("Music player backup {}.json", chrono::Local::now().format("%Y-%m-%d"));
+                let ask = async { rfd::AsyncFileDialog::new().set_file_name(name).add_filter("Backup", &["json"]).save_file().await.map(|h| h.path().to_path_buf()) };
+                return Task::perform(ask, Message::BackupTo);
+            }
+            Message::BackupTo(None) | Message::RestoreFrom(None) => {}
+            Message::BackupTo(Some(path)) => match crate::backup::save(&path) {
+                Ok(()) => self.say(format!("Everything is saved in {}", path.display())),
+                Err(e) => self.say(format!("Couldn't save it: {e}")),
+            },
+            Message::Restore => {
+                let ask = async { rfd::AsyncFileDialog::new().add_filter("Backup", &["json"]).pick_file().await.map(|h| h.path().to_path_buf()) };
+                return Task::perform(ask, Message::RestoreFrom);
+            }
+            Message::RestoreFrom(Some(path)) => match crate::backup::restore(&path) {
+                Ok(made) => {
+                    self.cfg = Config::clone(&config::get());
+                    self.read_library();
+                    self.reverted = None;
+                    self.apply_look();
+                    self.say(format!("Everything is as it was on {made}"));
+                    return self.scan();
+                }
+                Err(e) => self.say(format!("Couldn't bring it back: {e}")),
+            },
+            Message::CopyLook => {
+                self.say("Copied: paste it wherever you like, to share your look");
+                return iced::clipboard::write(crate::looks::to_text(&self.cfg));
+            }
+            Message::PasteLook => return iced::clipboard::read().map(Message::PastedLook),
+            Message::PastedLook(text) => match text.and_then(|t| crate::looks::from_text(&t, &self.cfg)) {
+                Some(look) => return self.set(Set::Look(Box::new(look))),
+                None => self.say("There is no look in the clipboard. Copy the whole text of one first."),
+            },
+            Message::WaitForKey(action) => {
+                if let Some(Dialog::Shortcuts(e)) = &mut self.dialog {
+                    *e = KeyEditor { waiting: Some(action), note: String::new() };
+                }
+            }
             Message::PickBackground => {
-                return Task::perform(
-                    async { rfd::AsyncFileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]).pick_file().await.map(|h| h.path().to_path_buf()) },
-                    Message::PickedBackground,
-                )
+                return Task::perform(ask_for_image(), Message::PickedBackground)
             }
             Message::PickedBackground(Some(p)) => return self.set(Set::BackgroundImage(p.to_string_lossy().into())),
             Message::PickedFolder(None) | Message::PickedBackground(None) => {}
             Message::Fonts(f) => self.fonts = f,
+            Message::Phone(event) => return self.on_phone(event),
+            Message::PhoneLinks(links) => {
+                self.phone.links = links;
+                return self.update(Message::PhoneLink(0));
+            }
+            Message::PhoneLink(i) => {
+                let Some(server) = &self.phone.server else { return Task::none() };
+                self.phone.link = i;
+                let link = self.phone.links.get(i).map(|l| l.clone() + &server.key());
+                self.phone.address = link.unwrap_or_default();
+                self.phone.qr = Some(qr_picture(&self.phone.address)).filter(|_| !self.phone.address.is_empty());
+            }
             Message::Loaded | Message::Frame(_) => {}
 
             // ── The desktop ──
             Message::Audio(event) => match event {
+                AudioEvent::Advanced(path) => {
+                    let here = self.queue.after(true).filter(|i| self.queue.songs[*i].path() == path);
+                    // (The queue may have changed at the last moment.)
+                    let Some(i) = here else { return self.next(true) };
+                    self.queue.go_to(i);
+                    return self.began();
+                }
                 AudioEvent::TrackEnded => return self.next(true),
-                AudioEvent::Error(e) => self.say(format!("Can't play this: {e}")),
-                _ => {}
+                AudioEvent::Failed(e) => {
+                    let title = self.current.as_ref().map(|s| s.title.clone()).unwrap_or_default();
+                    self.say(format!("Can't play “{title}”: {e}"));
+                    // On to the next, unless none of them can be played.
+                    self.failed += 1;
+                    if self.failed < self.queue.songs.len() && self.queue.repeat != Repeat::One {
+                        if !crate::youtube::is_shut(&e) {
+                            return self.next(true);
+                        }
+                        if let Some(i) = self.queue.next_here() {
+                            return self.start(i);
+                        }
+                    }
+                    self.failed = 0;
+                    self.stop();
+                }
+                AudioEvent::Silent => {
+                    if self.is_playing() && matches!(self.sleep, Some(Sleep::At(_))) {
+                        self.sleep = None;
+                        self.pause();
+                    }
+                }
+                AudioEvent::Error(e) => self.say(format!("There is no sound: {e}")),
             },
             Message::Mpris(cmd) => match cmd {
                 MprisCommand::Play if self.state == PlaybackState::Paused => self.resume(),
@@ -2188,15 +3552,34 @@ impl App {
                 MprisCommand::Next => return self.next(false),
                 MprisCommand::Previous => return self.previous(),
                 MprisCommand::Stop => self.stop(),
+                MprisCommand::SeekTo(to) => return self.update(Message::Seek(to)),
+                MprisCommand::SeekBy(secs) => return self.update(Message::SeekBy(secs)),
+                MprisCommand::Volume(v) => return self.update(Message::Volume(v)),
+                MprisCommand::Shuffle(on) if on != self.queue.shuffle => return self.update(Message::Shuffle),
+                MprisCommand::Loop(l) => {
+                    self.queue.repeat = match l {
+                        LoopStatus::None => Repeat::Off,
+                        LoopStatus::Track => Repeat::One,
+                        LoopStatus::Playlist => Repeat::All,
+                    };
+                    self.queue_changed();
+                    self.tell(MprisUpdate::Loop(l));
+                }
+                MprisCommand::Raise => return self.show_window(),
                 _ => {}
             },
+            Message::CloseAsked(_) if !self.cfg.close_hides => return iced::exit(),
+            Message::CloseAsked(id) => {
+                self.put_away = true;
+                return hide_window(id);
+            }
             Message::Tray(command) => {
                 use crate::tray::TrayCommand;
                 match command {
                     TrayCommand::PlayPause => return self.toggle_play(),
                     TrayCommand::Next => return self.next(false),
                     TrayCommand::Previous => return self.previous(),
-                    TrayCommand::ShowWindow => return show_window(),
+                    TrayCommand::ShowWindow => return self.show_window(),
                     TrayCommand::Quit => return iced::exit(),
                 }
             }
@@ -2277,10 +3660,25 @@ impl App {
         let card_size = crate::ui::views::home::card_size(self);
         let was_seen = self.sees_now_playing();
         let task = self.update(message);
+        if let Some(order) = self.queue.news(self.sleep == Some(Sleep::EndOfSong)) {
+            self.audio.send(order);
+        }
+        let tuning = Tuning::from(&self.cfg);
+        if tuning != self.tuning {
+            self.tuning = tuning.clone();
+            self.audio.send(AudioCommand::Tune(tuning));
+        }
+        if let Some(server) = &self.phone.server {
+            server.set_here(self.current.as_ref(), self.is_playing(), self.clock.position(), self.volume, (&self.queue.songs, self.queue.pos));
+        }
         self.last_panel = self.side_panel().unwrap_or(self.last_panel);
-        if self.glide.follow(self.arrangement(), self.dragging.is_some(), time) {
+        if self.glide.follow(self.arrangement(), self.dragging.is_some() || !self.cfg.animations, time) {
             self.card_size = card_size;
         }
+        let task = match self.to_fetch() {
+            Some(song) => Task::batch([task, self.fetch(song)]),
+            None => task,
+        };
         if was_seen && !self.sees_now_playing() {
             return Task::batch([task, self.sync_video()]);
         }
@@ -2290,6 +3688,33 @@ impl App {
     /// Whether the Now Playing page is there, or still on its way out.
     fn sees_now_playing(&self) -> bool {
         self.now_open || self.glide.now.now_playing > 0.0
+    }
+
+    /// Makes the window the small one.
+    fn shrink(&mut self, maximized: bool) -> Task<Message> {
+        (self.menu, self.dialog) = (None, None);
+        // (Its size without being maximised isn't known.)
+        self.mini = Some(Mini { usual: if maximized { START } else { self.window }, maximized, leaving: false });
+        let (to, on_top) = (self.mini_size, self.cfg.mini_on_top);
+        window::latest().and_then(move |id| {
+            let first = if maximized { window::maximize(id, false) } else { Task::none() };
+            first.chain(window::toggle_decorations(id)).chain(window::set_min_size(id, Some(mini::LEAST))).chain(resize(id, to)).chain(stay_on_top(id, on_top))
+        })
+    }
+
+    /// And the usual one again.
+    fn grow(&mut self) -> Task<Message> {
+        let Some(m) = &mut self.mini else { return Task::none() };
+        m.leaving = true;
+        let (to, maximized) = (m.usual, m.maximized);
+        // Where windows have the size their place gives them, it stays.
+        if self.window.width >= LEAST.width && self.window.height >= LEAST.height {
+            self.mini = None;
+        }
+        window::latest().and_then(move |id| {
+            let back = window::toggle_decorations(id).chain(resize(id, to)).chain(window::set_min_size(id, Some(LEAST))).chain(stay_on_top(id, false));
+            if maximized { back.chain(window::maximize(id, true)) } else { back }
+        })
     }
 
     fn set_fullscreen(&mut self, on: bool) -> Task<Message> {
@@ -2304,7 +3729,20 @@ impl App {
         use keyboard::key::Named;
         use keyboard::Key;
         // Dialogs have their own few keys; the shortcuts below are the player's.
-        match (&self.dialog, &key) {
+        match (&mut self.dialog, &key) {
+            (Some(Dialog::Shortcuts(e)), _) if e.waiting.is_some() => {
+                let (Some(action), Some(name)) = (e.waiting, keys::name(&key, mods)) else {
+                    if key == Key::Named(Named::Escape) {
+                        e.waiting = None;
+                    }
+                    return Task::none();
+                };
+                let had = keys::assign(&mut self.cfg.shortcuts, action, name).filter(|a| keys::key_of(&self.cfg.shortcuts, a).is_empty());
+                let title = |id: &str| keys::ACTIONS.iter().find(|(a, ..)| *a == id).map_or("", |(.., title)| title);
+                *e = KeyEditor { waiting: None, note: had.map(|a| format!("“{}” has no key now.", title(a))).unwrap_or_default() };
+                config::set(self.cfg.clone());
+                return Task::none();
+            }
             (_, Key::Named(Named::Escape)) => return self.update(Message::Escape),
             (Some(Dialog::Youtube(d)), Key::Named(k)) => {
                 let last = d.results.len().saturating_sub(1);
@@ -2331,64 +3769,72 @@ impl App {
             (Some(_), _) => return Task::none(),
             _ => {}
         }
+        let Some(action) = keys::name(&key, mods).and_then(|k| keys::action(&self.cfg.shortcuts, &k)) else { return Task::none() };
+        if self.mini.as_ref().is_some_and(|m| !m.leaving) {
+            match action {
+                "lyrics" => return self.update(Message::MiniLyrics),
+                "play" | "next" | "previous" | "back" | "forward" | "louder" | "quieter" | "mute" | "shuffle" | "repeat" | "like" | "video" | "mini" | "translation" | "pronunciation" | "lyrics_sooner" | "lyrics_later" | "rescan" | "quit" => {}
+                // The rest needs the whole window.
+                _ => return Task::batch([self.grow(), Task::done(Message::Key(key, mods))]),
+            }
+        }
         let step = self.cfg.seek_step as i64;
-        let message = match key.as_ref() {
-            Key::Named(Named::Space) => Message::PlayPause,
-            Key::Named(Named::ArrowRight) if mods.alt() => Message::Forward,
-            Key::Named(Named::ArrowLeft) if mods.alt() => Message::Back,
-            Key::Named(Named::ArrowRight) => Message::SeekBy(step),
-            Key::Named(Named::ArrowLeft) => Message::SeekBy(-step),
-            Key::Named(Named::ArrowDown) => return self.step_selection(1),
-            Key::Named(Named::ArrowUp) => return self.step_selection(-1),
-            Key::Named(Named::Enter) => match self.selected.last().cloned() {
+        let playing = self.current.as_ref().map(|s| vec![s.path().to_path_buf()]).unwrap_or_default();
+        let chosen = if self.selected.is_empty() { playing.clone() } else { self.selected.clone() };
+        if matches!(action, "add_to_playlist" | "edit") && chosen.iter().any(|p| stream::is_guest(p)) {
+            self.say("Add the song to your music first");
+            return Task::none();
+        }
+        let message = match action {
+            "play" => Message::PlayPause,
+            "next" => Message::Next,
+            "previous" => Message::Previous,
+            "back" => Message::SeekBy(-step),
+            "forward" => Message::SeekBy(step),
+            "louder" => Message::VolumeBy(self.cfg.volume_step),
+            "quieter" => Message::VolumeBy(-self.cfg.volume_step),
+            "mute" => Message::Mute,
+            "shuffle" => Message::Shuffle,
+            "repeat" => Message::CycleRepeat,
+            "like" if !playing.is_empty() => Message::Like(playing),
+            "now_playing" => Message::ToggleNowPlaying,
+            "video" => Message::ShowVideo(!(self.shows_video() && self.now_open)),
+            "fullscreen" => Message::Fullscreen,
+            "mini" if self.current.is_some() => Message::Mini,
+            "lyrics" => Message::ShowPanel(Panel::Lyrics),
+            "queue" => Message::ShowPanel(Panel::Queue),
+            "sound" => Message::OpenMenu(Menu::Sound),
+            "visualizer" => Message::Set(Set::Visualizer(!self.cfg.show_visualizer)),
+            "translation" => Message::Set(Set::Extra(Want::Translation, !self.cfg.lyrics_translation)),
+            "pronunciation" => Message::Set(Set::Extra(Want::Pronunciation, !self.cfg.lyrics_pronunciation)),
+            "lyrics_sooner" => Message::LyricsNudge(-0.5),
+            "lyrics_later" => Message::LyricsNudge(0.5),
+            "search" => Message::FocusSearch,
+            "add_music" => Message::OpenYoutube,
+            "add_to_playlist" if !chosen.is_empty() => Message::AskAdd(chosen),
+            "new_playlist" => Message::AskNew(Vec::new()),
+            "edit" if !chosen.is_empty() => Message::EditTags(chosen),
+            "delete" => Message::AskDelete(self.selected.clone()),
+            "select_all" => Message::SelectAll,
+            "up" => return self.step_selection(-1),
+            "down" => return self.step_selection(1),
+            "play_chosen" => match self.selected.last().cloned() {
                 Some(p) if self.page.is_list() => Message::PlayFrom(self.page.clone(), Some(p)),
                 _ => return Task::none(),
             },
-            Key::Named(Named::F5) => Message::Rescan,
-            Key::Named(Named::F11) => Message::Fullscreen,
-            Key::Named(Named::Delete) => Message::AskDelete(self.selected.clone()),
-            Key::Character(c) => {
-                let c = c.to_lowercase();
-                if mods.command() {
-                    match c.as_str() {
-                        "f" => Message::FocusSearch,
-                        "a" => Message::SelectAll,
-                        "k" => Message::OpenDialog(Dialog::Shortcuts),
-                        "," => Message::Go(Page::Settings(self.section)),
-                        "q" => return iced::exit(),
-                        _ => return Task::none(),
-                    }
-                } else {
-                    let playing = self.current.as_ref().map(|s| vec![s.path().to_path_buf()]).unwrap_or_default();
-                    let chosen = if self.selected.is_empty() { playing.clone() } else { self.selected.clone() };
-                    match c.as_str() {
-                        "n" => Message::Next,
-                        "p" => Message::Previous,
-                        "s" => Message::Shuffle,
-                        "r" => Message::CycleRepeat,
-                        "+" | "=" => Message::VolumeBy(self.cfg.volume_step),
-                        "-" => Message::VolumeBy(-self.cfg.volume_step),
-                        "m" => Message::Mute,
-                        "/" => Message::FocusSearch,
-                        "l" | "f" if !playing.is_empty() => Message::Like(playing),
-                        "e" if !chosen.is_empty() => Message::EditTags(chosen),
-                        "a" if !chosen.is_empty() => Message::AskAdd(chosen),
-                        "c" => Message::AskNew(Vec::new()),
-                        "t" => Message::ToggleNowPlaying,
-                        "v" => Message::ShowVideo(!(self.shows_video() && self.now_open)),
-                        "k" => Message::ShowPanel(Panel::Lyrics),
-                        "u" => Message::ShowPanel(Panel::Queue),
-                        "j" => Message::Set(Set::Extra(Want::Pronunciation, !self.cfg.lyrics_pronunciation)),
-                        "g" => Message::Set(Set::Extra(Want::Translation, !self.cfg.lyrics_translation)),
-                        "b" => Message::Set(Set::Visualizer(!self.cfg.show_visualizer)),
-                        "[" => Message::LyricsNudge(-0.5),
-                        "]" => Message::LyricsNudge(0.5),
-                        "y" => Message::OpenYoutube,
-                        "?" => Message::OpenDialog(Dialog::Shortcuts),
-                        _ => return Task::none(),
-                    }
-                }
-            }
+            "page_back" => Message::Back,
+            "page_forward" => Message::Forward,
+            "home" => Message::Go(Page::Home),
+            "songs" => Message::Go(Page::Songs),
+            "sidebar" => Message::Set(Set::Sidebar(match self.cfg.sidebar.as_str() {
+                "full" => "icons".into(),
+                "icons" => "hidden".into(),
+                _ => "full".into(),
+            })),
+            "rescan" => Message::Rescan,
+            "shortcuts" => Message::OpenDialog(Dialog::Shortcuts(KeyEditor::default())),
+            "settings" => Message::Go(Page::Settings(self.section)),
+            "quit" => return iced::exit(),
             _ => return Task::none(),
         };
         self.update(message)
@@ -2411,7 +3857,13 @@ impl App {
                 }
             }
             Set::FollowSystem(on) => c.theme_mode = if on { "auto" } else { "manual" }.into(),
-            Set::Preset(p) => (c.theme_mode, c.theme_preset) = ("manual".into(), p),
+            Set::Preset(p) => {
+                // The first own theme starts as the one in use.
+                if p == theme::OWN && c.own_base.is_empty() {
+                    [c.own_base, c.own_panels, c.own_text, c.own_accent] = theme::colors_now();
+                }
+                (c.theme_mode, c.theme_preset) = ("manual".into(), p);
+            }
             Set::Accent(a) => c.accent = a,
             Set::Font(f) => c.ui_font = f,
             Set::Scale(v) => c.ui_scale = v.clamp(0.7, 1.6),
@@ -2419,9 +3871,23 @@ impl App {
             Set::Radius(v) => c.corner_radius = v,
             Set::Glass(on) => c.use_glassmorphism = on,
             Set::Background(k) => c.background_kind = k,
-            Set::BackgroundColor(v) => c.background_color = v,
-            Set::GradientFrom(v) => c.background_gradient_from = v,
-            Set::GradientTo(v) => c.background_gradient_to = v,
+            Set::Color(which, text) => {
+                if let Some(color) = theme::parse_color_str(&text) {
+                    self.picking = theme::to_hsv(color);
+                }
+                set_color(c, which, text);
+            }
+            Set::Hsv(which, hsv) => {
+                self.picking = hsv;
+                set_color(c, which, theme::to_hex(theme::from_hsv(hsv)));
+            }
+            Set::Dim(v) => c.background_dim = v,
+            Set::BackgroundMoves(on) => c.background_moves = on,
+            Set::Look(look) => {
+                let columns = persist::get(|db| db.table_columns.clone());
+                self.reverted = Some(Reverted { parts: crate::looks::PARTS, cfg: before.clone(), columns, widths: (self.sidebar_width, self.panel_width) });
+                *c = *look;
+            }
             Set::GradientAngle(v) => c.background_gradient_angle = v,
             Set::BackgroundImage(p) => c.background_image = p,
             Set::Sidebar(k) => c.sidebar = k,
@@ -2430,25 +3896,44 @@ impl App {
             Set::EdgeProgress(on) => c.progress_style = if on { "edge" } else { "center" }.into(),
             Set::Visualizer(on) => c.show_visualizer = on,
             Set::VisualizerInBar(on) => c.visualizer_in_bar = on,
-            Set::Mirrored(on) => c.spectrum_style = if on { "mirrored" } else { "bottom" }.into(),
+            Set::SpectrumStyle(s) => c.spectrum_style = s,
+            Set::SpectrumColors(s) => c.spectrum_colors = s,
+            Set::CoverShape(s) => c.cover_shape = s,
+            Set::Animations(on) => c.animations = on,
+            Set::StartPage(p) => c.start_page = p,
+            Set::ClickPlays(on) => c.click_plays = on,
+            Set::CardSize(v) => c.card_size = v,
+            Set::Greeting(s) => c.greeting = s,
+            Set::Mixes(on) => {
+                c.mixes = on;
+                self.mixes = if on { crate::mixes::of(&self.library) } else { Vec::new() };
+            }
+            Set::Discover(on) => {
+                c.discover = on;
+                after = Task::done(Message::Discover(false));
+            }
+            Set::LyricsFont(f) => c.lyrics_font = f,
+            Set::LyricsWeight(w) => c.lyrics_weight = w,
             Set::CoverSize(v) => c.cover_size = v,
             Set::CleanTitles(on) => c.clean_titles = on,
-            Set::HomeSection(name, on) => {
-                c.home_sections.retain(|s| *s != name);
+            Set::Shown(row, name, on) => {
+                let list = row.field(c);
+                list.retain(|s| *s != name);
                 if on {
-                    c.home_sections.push(name);
+                    list.push(name);
                 }
             }
-            Set::HomeUp(name) => {
-                if let Some(i) = c.home_sections.iter().position(|s| *s == name).filter(|i| *i > 0) {
-                    c.home_sections.swap(i, i - 1);
+            Set::MoveUp(row, name) => {
+                let list = row.field(c);
+                if let Some(i) = list.iter().position(|s| *s == name).filter(|i| *i > 0) {
+                    list.swap(i, i - 1);
                 }
             }
             Set::Notifications(on) => c.notifications = on,
             Set::LookUp(on) => c.look_up = on,
             Set::LyricsOnline(on) => c.lyrics_online = on,
             Set::LyricsSize(v) => c.lyrics_size = v,
-            Set::LyricsCentered(on) => c.lyrics_align = if on { "center" } else { "left" }.into(),
+            Set::LyricsAlign(a) => c.lyrics_align = a,
             Set::Extra(want, on) => want.set(c, on),
             Set::TranslateTo(l) => c.translate_to = l,
             Set::VideoQuality(q) => {
@@ -2464,7 +3949,33 @@ impl App {
             Set::DownloadFormat(f) => c.yt_dlp_format = f,
             Set::DownloadQuality(q) => c.yt_dlp_quality = q,
             Set::SeekStep(n) => c.seek_step = n,
+            Set::Crossfade(s) => c.crossfade = s,
+            Set::Loudness(l) => c.loudness = l,
+            Set::Equalizer(on) => c.equalizer = on,
+            Set::Band(i, db) => {
+                c.equalizer_bands.resize(crate::audio::dsp::BANDS, 0.0);
+                c.equalizer_bands[i] = db;
+            }
+            Set::Bands(all) => c.equalizer_bands = all.to_vec(),
+            Set::Speed(s) => c.speed = s,
+            Set::Output(o) => c.output = o,
+            Set::ShuffleStyle(o) => c.shuffle_style = o,
+            Set::WhenOver(w) => c.when_over = w,
+            Set::CarryOn(on) => c.carry_on = on,
+            Set::KeepHistory(on) => c.keep_history = on,
+            Set::Phone(on) => c.phone = on,
+            Set::PhoneWifi(on) => c.phone_wifi = on,
+            Set::MiniOnTop(on) => {
+                c.mini_on_top = on;
+                if self.mini.is_some() {
+                    after = window::latest().and_then(move |id| stay_on_top(id, on));
+                }
+            }
+            Set::CloseHides(on) => c.close_hides = on,
             Set::BotDir(d) => c.bot_data_dir = d,
+            Set::Discord(on) => c.discord = on,
+            Set::DiscordApp(id) => c.discord_app = id.chars().filter(char::is_ascii_digit).collect(),
+            Set::Updates(on) => c.updates = on,
         }
         if self.cfg.translate_to != before.translate_to {
             self.book.forget_translations();
@@ -2473,6 +3984,10 @@ impl App {
         self.apply_look();
         if (self.cfg.clean_titles, self.cfg.look_up) != (before.clean_titles, before.look_up) {
             after = Task::batch([after, self.rename_songs(), self.look_up_albums()]);
+        }
+        if (self.cfg.phone, self.cfg.phone_wifi) != (before.phone, before.phone_wifi) {
+            let started = self.run_phone();
+            after = Task::batch([after, started, self.find_phone_links()]);
         }
         Task::batch([after, self.find_lyrics(), self.sync_video()])
     }
@@ -2492,6 +4007,143 @@ impl App {
         }
     }
 
+    fn show_window(&mut self) -> Task<Message> {
+        // Hyprland can bring it to the front itself; elsewhere the window asks.
+        #[cfg(target_os = "linux")]
+        crate::system::spawn_detached(crate::system::command("hyprctl").args(["dispatch", "focuswindow", "class:lavanda"]).stdout(std::process::Stdio::null()));
+        let hidden = std::mem::take(&mut self.put_away) && !on_wayland();
+        let shown = window::latest().and_then(move |id| {
+            let there = if hidden { window::set_mode(id, window::Mode::Windowed) } else { Task::none() };
+            there.chain(Task::batch([window::minimize(id, false), window::gain_focus(id)]))
+        });
+        #[cfg(target_os = "linux")]
+        let shown = shown.chain(Task::future(ask_kwin("w.skipTaskbar = w.skipSwitcher = w.skipPager = w.minimized = false; if (workspace.windowList) workspace.activeWindow = w; else workspace.activeClient = w")).discard());
+        shown
+    }
+
+    fn own_picture(&mut self, page: Page, from: Option<PathBuf>) -> Task<Message> {
+        self.menu = None;
+        if let Some(Err(e)) = page.pictured().map(|what| pictures::choose(what, from.as_deref())) {
+            self.say(format!("Couldn't use this picture: {e}"));
+        }
+        self.regroup();
+        Task::none()
+    }
+
+    fn rename_playlist(&mut self, old: String, name: String) {
+        persist::rename_playlist(old.clone(), name.clone());
+        for p in self.back.iter_mut().chain(&mut self.forward).chain([&mut self.page]) {
+            if *p == Page::Playlist(old.clone()) {
+                *p = Page::Playlist(name.clone());
+            }
+        }
+        self.refresh();
+    }
+
+    fn delete_playlist(&mut self, name: String) -> Task<Message> {
+        persist::delete_playlist(name.clone());
+        self.back.retain(|p| *p != Page::Playlist(name.clone()));
+        self.forward.retain(|p| *p != Page::Playlist(name.clone()));
+        self.say(format!("Deleted the playlist “{name}”"));
+        if self.page == Page::Playlist(name) {
+            self.page = self.back.pop().unwrap_or(Page::Home);
+            return self.arrived();
+        }
+        Task::none()
+    }
+
+    // ── The player on the phone ──────────────────────────────────────────────
+
+    /// Starts its server, or ends it, as the settings say.
+    fn run_phone(&mut self) -> Task<Message> {
+        let p = &mut self.phone;
+        (p.server, p.error, p.qr) = (None, None, None);
+        if !self.cfg.phone {
+            return Task::none();
+        }
+        match phone::Server::start(self.cfg.phone_port, self.cfg.phone_wifi, phone::Look::now(), p.events.clone()) {
+            Ok(server) => {
+                if self.scanned {
+                    server.set_library(&self.library, &[]);
+                    server.set_index(self.index.clone());
+                }
+                p.server = Some(server);
+                if self.scanned {
+                    return self.make_index();
+                }
+            }
+            Err(e) => p.error = Some(e),
+        }
+        Task::none()
+    }
+
+    fn find_phone_links(&mut self) -> Task<Message> {
+        let Some(server) = &self.phone.server else { return Task::none() };
+        self.phone.code = server.new_pairing_code();
+        Task::perform(phone::addresses(server.port, self.cfg.phone_wifi), Message::PhoneLinks)
+    }
+
+    fn on_phone(&mut self, event: phone::Event) -> Task<Message> {
+        use phone::{Change, Event};
+        match event {
+            Event::Toggle => return self.update(Message::PlayPause),
+            Event::Play if !self.is_playing() => return self.update(Message::PlayPause),
+            Event::Pause if self.is_playing() => return self.update(Message::PlayPause),
+            Event::Next => return self.update(Message::Next),
+            Event::Previous => return self.update(Message::Previous),
+            Event::Seek(at) => return self.update(Message::Seek(Duration::from_secs_f64(at.max(0.0)))),
+            Event::Volume(v) => {
+                self.set_volume(v);
+                self.save_state();
+            }
+            Event::Jump(i) if i < self.queue.songs.len() => return self.start(i),
+            Event::Sleep(minutes) => {
+                let sleep = match minutes {
+                    0 => None,
+                    m if m < 0 => Some(Sleep::EndOfSong),
+                    m => Some(Sleep::At(Instant::now() + Duration::from_secs(m as u64 * 60))),
+                };
+                return self.set_sleep(sleep);
+            }
+            Event::Songs { songs, at, from, play } => {
+                let first = songs.get(at).map(|s| s.path().to_path_buf());
+                let task = self.play_list(songs, first.as_deref(), false);
+                if !from.is_zero() {
+                    self.audio.send(AudioCommand::Seek(from));
+                }
+                if !play {
+                    self.audio.send(AudioCommand::Pause);
+                }
+                return task;
+            }
+            Event::Enqueue { songs, next } => return self.enqueue(songs, next),
+            Event::Unwanted(song, on) => return self.set_unwanted(&[song.path().to_path_buf()], Some(&song.artist).filter(|_| !on).map(String::as_str), on),
+            Event::Like(path, on) if self.is_liked(&path) != on => return self.update(Message::Like(vec![path])),
+            Event::Playlist(name, change) => {
+                let there = persist::playlist_names();
+                match change {
+                    Change::New(songs) if !there.contains(&name) => persist::write(|db| _ = db.playlists.insert(name, songs)),
+                    Change::Add(songs) if there.contains(&name) => songs.into_iter().for_each(|s| persist::add_to_playlist(name.clone(), s)),
+                    Change::Remove(song) => return self.update(Message::RemoveFrom(name, vec![song])),
+                    Change::Rename(new) if there.contains(&name) && !there.contains(&new) => self.rename_playlist(name, new),
+                    Change::Delete if there.contains(&name) => return self.delete_playlist(name),
+                    _ => {}
+                }
+                self.refresh();
+            }
+            Event::Played(song, at, secs) => {
+                let path = song.path().to_path_buf();
+                self.plays.insert(path.clone(), persist::increment_play_count(path.clone()));
+                persist::add_to_recently_played(path);
+                crate::history::add(&song, at, secs);
+                self.refresh();
+            }
+            Event::Added => return self.update(Message::Rescan),
+            _ => {}
+        }
+        Task::none()
+    }
+
     fn delete(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
         let mut gone = Vec::new();
         let mut failed = Vec::new();
@@ -2508,10 +4160,8 @@ impl App {
         self.library.retain(|s| !is_gone(s));
         // The playing song too: go on with the one that follows it.
         let playing = self.current.as_ref().is_some_and(is_gone);
-        let before = self.queue[..self.pos.min(self.queue.len())].iter().filter(|s| is_gone(s)).count();
-        self.queue.retain(|s| !is_gone(s));
-        self.unshuffled.iter_mut().for_each(|q| q.retain(|s| !is_gone(s)));
-        self.pos = self.pos.saturating_sub(before);
+        self.queue.forget(is_gone);
+        self.queue_changed();
         self.regroup();
         self.refresh();
         let page = self.leave_empty_groups();
@@ -2521,8 +4171,8 @@ impl App {
             (n, Some(e)) => format!("{}; {} failed: {e}", count(n, "song deleted", "songs deleted"), failed.len()),
         });
         if playing {
-            if self.pos < self.queue.len() && self.is_playing() {
-                return Task::batch([page, self.start(self.pos)]);
+            if self.queue.current().is_some() && self.is_playing() {
+                return Task::batch([page, self.start(self.queue.pos)]);
             }
             self.stop();
             self.current = None;
@@ -2593,10 +4243,10 @@ impl App {
             if let Some(Dialog::Youtube(d)) = &mut self.dialog {
                 let i = d.downloading.take();
                 match result {
-                    Ok(path) => {
+                    Ok(_) => {
                         d.saved.extend(i);
-                        let name = path.and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()));
-                        d.status = Some(format!("Added {}", name.map_or("the song".into(), |n| format!("“{}”", n.chars().take(48).collect::<String>()))));
+                        let title = i.and_then(|i| d.results.get(i)).map(|r| r.title.chars().take(48).collect::<String>());
+                        d.status = Some(format!("Added {}", title.map_or("the song".into(), |t| format!("“{t}”"))));
                     }
                     Err(e) => d.error = Some(e),
                 }
@@ -2606,7 +4256,6 @@ impl App {
         let radius_free = |bytes: &[u8]| wide_image(bytes, 192, 108);
         let Some(Dialog::Youtube(d)) = &mut self.dialog else { return Task::none() };
         match message {
-            Message::YtChecked(err) => d.preflight_error = err,
             Message::YtQuery(v) => d.query = v,
             Message::YtSubmit => {
                 let query = d.query.trim().to_string();
@@ -2636,7 +4285,7 @@ impl App {
             }
             Message::YtSearched(Err(e)) => (d.searching, d.error) = (false, Some(e)),
             Message::YtSearched(Ok(results)) => {
-                (d.searching, d.preflight_error, d.list_title, d.preview, d.status) = (false, None, None, None, None);
+                (d.searching, d.list_title, d.preview, d.status) = (false, None, None, None);
                 d.thumbs.clear();
                 d.saved.clear();
                 if results.is_empty() {
@@ -2677,7 +4326,7 @@ impl App {
             Message::YtDownloadAll => {
                 let stem = d.list_title.clone().unwrap_or_else(|| "Imported".into());
                 let links: HashMap<String, String> = d.results.iter().map(|r| (r.id.clone(), r.url.clone())).collect();
-                let rows = d.results.iter().map(|r| crate::playlist_io::Row { id: r.id.clone(), title: r.title.clone(), artist: r.uploader.clone() }).collect();
+                let rows = d.results.iter().map(|r| playlist_io::Row { id: r.id.clone(), title: r.title.clone(), artist: r.uploader.clone(), ..Default::default() }).collect();
                 self.dialog = None;
                 return self.begin_import(stem, rows, move |r| links.get(&r.id).cloned().unwrap_or_default());
             }
@@ -2703,13 +4352,12 @@ impl App {
         use iced::Event;
 
         let mut subs = vec![
-            channel("audio", &self.audio_events, |e| match e {
-                // The clock has these already.
-                AudioEvent::Progress { .. } | AudioEvent::Playing | AudioEvent::Paused | AudioEvent::Stopped => None,
-                e => Some(Message::Audio(e)),
-            }),
+            channel("audio", &self.audio_events, |e| Some(Message::Audio(e))),
             channel("mpris", &self.mpris_cmds, |c| Some(Message::Mpris(c))),
             channel("tray", &self.tray_cmds, |c| Some(Message::Tray(c))),
+            channel("calls", &self.calls, |_| Some(Message::Tray(crate::tray::TrayCommand::ShowWindow))),
+            window::close_requests().map(Message::CloseAsked),
+            channel("phone", &self.phone_events, |e| Some(Message::Phone(e))),
             window::resize_events().map(|(_, size)| Message::Resized(size)),
             iced::time::every(Duration::from_secs(3600)).map(|_| Message::EveryHour),
             listen_with(|event, status, _| match (event, status) {
@@ -2718,11 +4366,12 @@ impl App {
                     None
                 }
                 (Event::Keyboard(Key::ModifiersChanged(m)), _) => Some(Message::Modifiers(m)),
-                (Event::Keyboard(Key::KeyPressed { key, modifiers, .. }), Status::Ignored) => Some(Message::Key(key, modifiers)),
+                (Event::Keyboard(Key::KeyPressed { modified_key, physical_key, modifiers, .. }), Status::Ignored) => Some(Message::Key(keys::typed(modified_key, physical_key), modifiers)),
                 // Text boxes keep Esc for themselves (they only lose the focus).
                 (Event::Keyboard(Key::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }), Status::Captured) => Some(Message::Escape),
                 (Event::Mouse(Mouse::ButtonPressed(iced::mouse::Button::Back)), _) => Some(Message::Back),
                 (Event::Mouse(Mouse::ButtonPressed(iced::mouse::Button::Forward)), _) => Some(Message::Forward),
+                (Event::Window(window::Event::Focused), _) => Some(Message::LookAgain),
                 _ => None,
             }),
         ];
@@ -2732,10 +4381,20 @@ impl App {
         if self.status.is_some() {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::ClearStatus));
         }
+        if self.is_playing() {
+            subs.push(iced::time::every(Duration::from_secs(5)).map(|_| Message::Tick));
+        }
+        if self.tools.getting {
+            // (Shows how much has arrived.)
+            subs.push(iced::time::every(Duration::from_millis(300)).map(|_| Message::ClearStatus));
+        }
         if self.glide.is_moving() {
             subs.push(window::frames().map(Message::Frame));
         }
-        if self.dragging.is_some() {
+        if self.lifted.is_some() {
+            subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Message::Edge));
+        }
+        if self.dragging.is_some() || self.lifted.is_some() {
             subs.push(listen_with(|event, _, _| match event {
                 Event::Mouse(Mouse::CursorMoved { position }) => Some(Message::DragTo(position.x)),
                 Event::Mouse(Mouse::ButtonReleased(iced::mouse::Button::Left)) => Some(Message::DragEnd),
@@ -2750,6 +4409,7 @@ impl App {
 
 /// The size a new window has.
 const START: Size = Size::new(1180.0, 760.0);
+const LEAST: Size = Size::new(700.0, 480.0);
 /// The sidebar and the side panel, until they are dragged wider or narrower.
 const WIDTHS: (f32, f32) = (232.0, 380.0);
 
@@ -2765,6 +4425,56 @@ pub fn artist_of(s: &Song) -> &str {
 /// "1 song", "3 songs".
 pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Gives a size to a window that has just lost or got its title bar, or was
+/// maximised. On Wayland it is given one then, and again once it is smaller,
+/// so it is asked for twice.
+fn resize(id: window::Id, to: Size) -> Task<Message> {
+    let wait = || Task::future(tokio::time::sleep(Duration::from_millis(150))).discard();
+    wait().chain(window::resize(id, to)).chain(wait()).chain(window::resize(id, to))
+}
+
+/// Puts the window away while the music goes on.
+fn hide_window(id: window::Id) -> Task<Message> {
+    if !on_wayland() {
+        return window::set_mode(id, window::Mode::Hidden);
+    }
+    // There it can only be made small.
+    let hidden = window::minimize(id, true);
+    #[cfg(target_os = "linux")]
+    let hidden = hidden.chain(Task::future(ask_kwin("w.skipTaskbar = w.skipSwitcher = w.skipPager = true")).discard());
+    hidden
+}
+
+fn on_wayland() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty())
+}
+
+/// Whether the window is kept above the others.
+fn stay_on_top(id: window::Id, on: bool) -> Task<Message> {
+    let level = window::set_level(id, if on { window::Level::AlwaysOnTop } else { window::Level::Normal });
+    #[cfg(target_os = "linux")]
+    let level = level.chain(Task::future(ask_kwin(if on { "w.keepAbove = true" } else { "w.keepAbove = false" })).discard());
+    level
+}
+
+/// On Wayland a program has no say in such things, but KDE's window manager
+/// can be asked: to `do_this` with the window `w`. (Others don't answer, and
+/// nothing happens.)
+#[cfg(target_os = "linux")]
+async fn ask_kwin(do_this: &'static str) -> zbus::Result<()> {
+    const NAME: &str = "lavanda-mini";
+    let file = crate::system::cache_dir().join("mini.js");
+    std::fs::write(&file, format!("for (const w of workspace.windowList ? workspace.windowList() : workspace.clientList()) if (w.pid === {}) {{ {do_this}; }}\n", std::process::id()))?;
+    let bus = zbus::Connection::session().await?;
+    let scripts = zbus::Proxy::new(&bus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting").await?;
+    let _: bool = scripts.call("unloadScript", &(NAME,)).await?;
+    let number: i32 = scripts.call("loadScript", &(file.to_string_lossy(), NAME)).await?;
+    let script = zbus::Proxy::new(&bus, "org.kde.KWin", format!("/Scripting/Script{number}"), "org.kde.kwin.Script").await?;
+    script.call::<_, _, ()>("run", &()).await?;
+    let _: bool = scripts.call("unloadScript", &(NAME,)).await?;
+    Ok(())
 }
 
 fn look_up_video(id: String) -> Task<Message> {
@@ -2805,25 +4515,15 @@ fn channel<T: Send + 'static>(name: &'static str, holder: &Shared<T>, map: fn(T)
     Subscription::run_with(Data(name, holder.clone(), map), stream::<T>)
 }
 
-fn show_window() -> Task<Message> {
-    // Hyprland can bring it to the front itself; elsewhere the window asks.
-    spawn_detached(std::process::Command::new("hyprctl").args(["dispatch", "focuswindow", "class:lavanda"]).stdout(std::process::Stdio::null()));
-    window::latest().and_then(|id| Task::batch([window::minimize(id, false), window::gain_focus(id)]))
-}
-
 /// The families of the installed fonts.
 async fn installed_fonts() -> Vec<String> {
-    let out = tokio::process::Command::new("fc-list").args([":", "family"]).output().await;
-    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-    let mut names: Vec<String> = text.lines().filter_map(|l| l.split(',').next()).map(|n| n.trim().to_string()).filter(|n| !n.is_empty() && !n.starts_with('.')).collect();
+    let mut fonts = iced::advanced::graphics::text::font_system().write().expect("fonts");
+    let mut names: Vec<String> = fonts.raw().db().faces().filter_map(|f| f.families.first()).map(|(n, _)| n.clone()).filter(|n| !n.is_empty() && !n.starts_with('.')).collect();
+    drop(fonts);
     names.push("Inter".into());
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup();
     names
-}
-
-fn cache_dir() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".cache/lavanda")
 }
 
 fn find_cover(path: PathBuf) -> Task<Message> {
@@ -2846,18 +4546,23 @@ fn make_cover(path: &Path) -> Option<Cover> {
     let bytes = load_cover(path)?;
     let img = image::load_from_memory(&bytes).ok()?;
     let art = crate::cover::square_cover(&img, SIZE);
-    // Tiny and blurred: stretched over the window it becomes a soft wash of
-    // the cover's colours, far cheaper than blurring at full size.
-    let small = image::imageops::blur(&img.thumbnail(64, 64), 3.0);
-    let tone = CoverTone::measure(&small);
-    let file = cache_dir().join("cover.jpg");
-    let url = std::fs::create_dir_all(cache_dir()).and_then(|_| std::fs::write(&file, &bytes)).is_ok().then(|| format!("file://{}", file.display()));
+    let (backdrop, tone) = make_backdrop(&img);
+    let file = crate::system::cache_dir().join("cover.jpg");
+    let url = std::fs::create_dir_all(crate::system::cache_dir()).and_then(|_| std::fs::write(&file, &bytes)).is_ok().then(|| format!("file://{}", file.display()));
     Some(Cover {
         art: Handle::from_rgba(SIZE, SIZE, art.into_raw()),
-        backdrop: Handle::from_rgba(small.width(), small.height(), small.into_raw()),
+        backdrop,
         tone,
         url,
     })
+}
+
+/// Tiny and blurred: stretched over the window it becomes a soft wash of the
+/// cover's colours, far cheaper than blurring at full size.
+fn make_backdrop(img: &image::DynamicImage) -> (Handle, CoverTone) {
+    let small = image::imageops::blur(&img.thumbnail(64, 64), 3.0);
+    let tone = CoverTone::measure(&small);
+    (Handle::from_rgba(small.width(), small.height(), small.into_raw()), tone)
 }
 
 /// A small cover for lists or a larger one for cards, kept on disk: reading
@@ -2867,14 +4572,16 @@ fn make_thumb(path: &Path, large: bool) -> Option<Handle> {
     let size = if large { 360 } else { 96 };
     let mut h = DefaultHasher::new();
     (path, std::fs::metadata(path).ok()?.modified().ok()).hash(&mut h);
-    let file = cache_dir().join(format!("thumbs/{:016x}-{size}.jpg", h.finish()));
+    let file = crate::system::cache_dir().join(format!("thumbs/{:016x}-{size}.jpg", h.finish()));
     if let Some(px) = std::fs::read(&file).ok().and_then(|b| image::load_from_memory(&b).ok()) {
         let px = px.to_rgba8();
         return Some(Handle::from_rgba(px.width(), px.height(), px.into_raw()));
     }
-    let px = if path.starts_with(pictures::dir()) {
+    let px = if path.starts_with(pictures::dir()) || path.starts_with(pictures::own_dir()) {
         // Square already, and what is plain at a logo's edges belongs there.
         image::load_from_memory(&std::fs::read(path).ok()?).ok()?.resize_to_fill(size, size, image::imageops::FilterType::Triangle).to_rgba8()
+    } else if stream::is_guest(path) {
+        crate::cover::square_cover(&image::load_from_memory(&std::fs::read(path).ok()?).ok()?, size)
     } else {
         crate::cover::square_cover(&image::load_from_memory(&load_cover(path)?).ok()?, size)
     };
@@ -2883,24 +4590,40 @@ fn make_thumb(path: &Path, large: bool) -> Option<Handle> {
     Some(Handle::from_rgba(size, size, px.into_raw()))
 }
 
+/// Draws a card to share, in the background.
+async fn picture_of(card: impl FnOnce() -> iced::Element<'static, Message> + Send + 'static) -> Option<(Handle, Arc<Vec<u8>>)> {
+    let draw = move || {
+        let (pixels, w, h) = share::draw(card())?;
+        let mut file = std::io::Cursor::new(Vec::new());
+        let picture = image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(w, h, pixels.clone())?).to_rgb8();
+        picture.write_to(&mut file, image::ImageFormat::Png).ok()?;
+        Some((Handle::from_rgba(w, h, pixels), Arc::new(file.into_inner())))
+    };
+    tokio::task::spawn_blocking(draw).await.ok().flatten()
+}
+
+async fn ask_for_image() -> Option<PathBuf> {
+    rfd::AsyncFileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]).pick_file().await.map(|h| h.path().to_path_buf())
+}
+
+/// A link for the phone's camera.
+fn qr_picture(link: &str) -> Handle {
+    const DOT: u32 = 8;
+    let dots = phone::qr(link);
+    // (Cameras need the white around it.)
+    let side = (dots.len() as u32 + 8) * DOT;
+    let px = image::RgbaImage::from_fn(side, side, |x, y| {
+        let at = |v: u32| (v / DOT).checked_sub(4).map(|v| v as usize);
+        let dark = at(x).zip(at(y)).and_then(|(x, y)| dots.get(y)?.get(x).copied()).unwrap_or(false);
+        image::Rgba(if dark { [0, 0, 0, 255] } else { [255; 4] })
+    });
+    Handle::from_rgba(side, side, px.into_raw())
+}
+
 /// A YouTube thumbnail, cut to 16:9.
 fn wide_image(bytes: &[u8], w: u32, h: u32) -> Option<Handle> {
     let px = image::load_from_memory(bytes).ok()?.resize_to_fill(w, h, image::imageops::FilterType::Triangle).to_rgba8();
     Some(Handle::from_rgba(w, h, px.into_raw()))
-}
-
-/// Percent-encodes `text` for a URL query (`&`, `#`, `/`, … in names
-/// would otherwise cut the query short). Spaces become `+`.
-pub fn url_encode(text: &str) -> String {
-    let mut out = String::new();
-    for b in text.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
 }
 
 /// How bright a cover is, and its most vivid colour.
@@ -2961,19 +4684,6 @@ impl CoverTone {
     }
 }
 
-/// Starts a helper program without waiting for it, but reaps it once it
-/// exits; a child nobody waits for lingers as a zombie process (one per
-/// track change, for notify-send). Returns whether it started.
-fn spawn_detached(cmd: &mut std::process::Command) -> bool {
-    match cmd.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
-            true
-        }
-        Err(_) => false,
-    }
-}
-
 pub fn run() -> iced::Result {
     let saved = crate::state::load().window.map_or(START, |(w, h)| Size::new(w as f32, h as f32));
     let mut app = iced::application(App::new, App::step, crate::ui::views::root)
@@ -2987,10 +4697,12 @@ pub fn run() -> iced::Result {
         .default_font(iced::Font::with_name("Inter"))
         .window(window::Settings {
             size: saved,
-            min_size: Some(Size::new(700.0, 480.0)),
+            min_size: Some(LEAST),
+            exit_on_close_request: false,
             // Shown on X11; Wayland compositors take the icon from the
             // .desktop file matching the application id.
             icon: window::icon::from_file_data(TUX_PNG, None).ok(),
+            #[cfg(target_os = "linux")]
             platform_specific: window::settings::PlatformSpecific { application_id: "lavanda".into(), ..Default::default() },
             ..Default::default()
         });
@@ -3005,12 +4717,6 @@ pub fn run() -> iced::Result {
 #[cfg(test)]
 mod tests {
     use super::{theme, CoverTone};
-
-    #[test]
-    fn url_encoding_keeps_the_whole_query() {
-        assert_eq!(super::url_encode("AC/DC & Friends #1"), "AC%2FDC+%26+Friends+%231");
-        assert_eq!(super::url_encode("夜"), "%E5%A4%9C");
-    }
 
     #[test]
     fn text_is_readable_on_every_cover() {

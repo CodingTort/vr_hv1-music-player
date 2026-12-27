@@ -13,27 +13,24 @@ pub struct SavedState {
     /// The window's size when it was closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<(u32, u32)>,
+    /// And that of the small window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mini: Option<(u32, u32)>,
     #[serde(serialize_with = "crate::config::tidy_opt_f32", skip_serializing_if = "Option::is_none")]
     pub lyrics_width: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyrics_romaji: Option<bool>,
+    /// The page that was open, if the player is to start there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
 }
 
 fn state_path() -> PathBuf {
-    let xdg = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| {
-        format!(
-            "{}/.config",
-            std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())
-        )
-    });
-    PathBuf::from(xdg).join("lavanda").join("state.toml")
+    crate::system::config_dir().join("state.toml")
 }
 
 pub fn load() -> SavedState {
-    let Ok(content) = std::fs::read_to_string(state_path()) else {
-        return SavedState::default();
-    };
-    toml::from_str(&content).unwrap_or_default()
+    crate::persist::read_file(&state_path(), |text| toml::from_str(text).ok()).unwrap_or_default()
 }
 
 /// The romaji switch used to be kept here; it is a setting now.

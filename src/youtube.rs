@@ -10,9 +10,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tokio::process::Command;
 
 use crate::config::Config;
+use crate::system::async_command;
 
 /// How long to wait for a search before giving up.
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -21,10 +21,8 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// A single result from a YouTube search.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
 pub struct YtResult {
-    /// Kept for deduplication and future use; not currently rendered.
-    #[allow(dead_code)]
     pub id: String,
     pub title: String,
     pub uploader: String,
@@ -63,35 +61,10 @@ enum RawPayload {
     Single(Box<RawEntry>),
 }
 
-/// Set once yt-dlp has been found working, so later checks are free.
-static YT_DLP_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Returns an error string if yt-dlp is unusable, otherwise `None`. Runs
-/// `yt-dlp --version` (a fraction of a second) only until it has worked once.
-pub fn preflight(cfg: &Config) -> Option<String> {
-    use std::sync::atomic::Ordering;
-    if YT_DLP_OK.load(Ordering::Relaxed) {
-        return None;
-    }
-    let out = std::process::Command::new(&cfg.yt_dlp_path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output();
-
-    match out {
-        Ok(o) if o.status.success() => {
-            YT_DLP_OK.store(true, Ordering::Relaxed);
-            None
-        }
-        Ok(_) => Some(format!(
-            "yt-dlp returned an error (is '{}' working?)",
-            cfg.yt_dlp_path
-        )),
-        Err(_e) => Some(format!(
-            "yt-dlp not found at '{}' — install it with: sudo pacman -S yt-dlp",
-            cfg.yt_dlp_path
-        )),
-    }
+/// What is missing for anything from YouTube to work.
+pub fn preflight() -> Option<String> {
+    let missing = crate::tools::missing();
+    crate::tools::needed(&missing).then(|| format!("{LACKING} {}, which this computer doesn't have yet", crate::tools::listed(&missing)))
 }
 
 /// Formats a second count as m:ss (or h:mm:ss).
@@ -105,6 +78,17 @@ fn fmt_duration(secs: f64) -> String {
     }
 }
 
+/// What is said when YouTube gives this computer nothing, whichever song it is
+/// asked for.
+const OFFLINE: &str = "No connection to YouTube";
+const REFUSED: &str = "YouTube is refusing this computer for now, as it does after many requests or with a VPN. Try again later";
+const LACKING: &str = "Songs from YouTube need";
+
+/// Whether this keeps all other songs from coming too.
+pub fn is_shut(error: &str) -> bool {
+    [OFFLINE, REFUSED, LACKING].iter().any(|e| error.starts_with(e))
+}
+
 /// A line of yt-dlp's errors without its prefixes and advice.
 pub fn plain_error(line: &str) -> String {
     let line = line.trim().trim_start_matches("ERROR: ");
@@ -114,9 +98,12 @@ pub fn plain_error(line: &str) -> String {
         None => line,
     };
     let line = ["; please report", " (caused by", " Use --cookies"].iter().fold(line, |l, cut| l.split(cut).next().unwrap_or(l)).trim();
-    const OFFLINE: [&str; 5] = ["name resolution", "Name or service not known", "unreachable", "timed out", "Connection refused"];
-    if OFFLINE.iter().any(|w| line.contains(w)) {
-        return "No connection to YouTube".into();
+    let says = |words: &[&str]| words.iter().any(|w| line.contains(w));
+    if says(&["name resolution", "Name or service not known", "unreachable", "timed out", "Connection refused"]) {
+        return OFFLINE.into();
+    }
+    if says(&["not a bot", "rate-limited", "HTTP Error 429"]) {
+        return REFUSED.into();
     }
     line.to_string()
 }
@@ -141,8 +128,11 @@ fn clean_error(stderr: &str, stdout: &str) -> String {
             break;
         }
     }
-    if lines.is_empty() {
-        "yt-dlp failed with no output".to_string()
+    if let Some(all) = lines.iter().find(|l| [OFFLINE, REFUSED].contains(&l.as_str())) {
+        all.clone()
+    } else if lines.is_empty() {
+        // Lines in brackets tell how far it is, unless there is nothing else.
+        stderr.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("yt-dlp failed without saying why").to_string()
     } else {
         lines.join(" · ")
     }
@@ -169,7 +159,7 @@ pub async fn search(query: &str, limit: usize) -> Result<Vec<YtResult>, String> 
 
 async fn search_once(query: &str, limit: usize) -> Result<Vec<YtResult>, String> {
     let cfg = crate::config::get();
-    if let Some(err) = preflight(&cfg) {
+    if let Some(err) = preflight() {
         return Err(err);
     }
 
@@ -177,7 +167,7 @@ async fn search_once(query: &str, limit: usize) -> Result<Vec<YtResult>, String>
 
     let out = tokio::time::timeout(
         SEARCH_TIMEOUT,
-        Command::new(&cfg.yt_dlp_path)
+        async_command(&cfg.yt_dlp_path)
             // --flat-playlist reads the results off the search page instead of
             // loading every video: ~1 s instead of ~30–60 s for 15 results.
             .args(["--no-warnings", "--ignore-config", "--flat-playlist", "-J"])
@@ -231,6 +221,29 @@ fn to_results(entries: Vec<RawEntry>) -> Vec<YtResult> {
         .collect()
 }
 
+pub fn link(id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={id}")
+}
+
+/// Whether this can be a video's id.
+pub fn is_id(id: &str) -> bool {
+    id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The first albums (or singles) of YouTube Music for these words: their
+/// names and songs.
+pub async fn albums(words: &str) -> Result<Vec<(String, Vec<YtResult>)>, String> {
+    let found = read_link(&format!("https://music.youtube.com/search?{}#albums", crate::system::query(&[("q", words)])), Some(4)).await?;
+    let looked: Vec<_> = found.items.into_iter().map(|album| tokio::spawn(async move { read_link(&album.url, Some(200)).await })).collect();
+    let mut all = Vec::new();
+    for album in looked {
+        if let Ok(Ok(Resolved { list_title: Some(title), items })) = album.await {
+            all.push((title, items));
+        }
+    }
+    Ok(all)
+}
+
 /// The YouTube video id in a watch, youtu.be, shorts or embed link.
 fn youtube_id(url: &str) -> Option<String> {
     let url = url.trim();
@@ -267,16 +280,22 @@ pub struct Resolved {
 }
 
 pub async fn resolve(link: &str) -> Result<Resolved, String> {
+    read_link(link, None).await
+}
+
+/// `most`: only the first so many (a mix never ends).
+async fn read_link(link: &str, most: Option<usize>) -> Result<Resolved, String> {
     let cfg = crate::config::get();
-    if let Some(err) = preflight(&cfg) {
+    if let Some(err) = preflight() {
         return Err(err);
     }
     let link = link.trim();
     let link = if link.starts_with("http") { link.to_string() } else { format!("https://{link}") };
     let out = tokio::time::timeout(
         SEARCH_TIMEOUT,
-        Command::new(&cfg.yt_dlp_path)
+        async_command(&cfg.yt_dlp_path)
             .args(["--no-warnings", "--ignore-config", "--flat-playlist", "-J"])
+            .args(most.iter().flat_map(|n| ["--playlist-end".to_string(), n.to_string()]))
             .arg(&link)
             .stdin(Stdio::null())
             .output(),
@@ -301,14 +320,13 @@ pub async fn resolve(link: &str) -> Result<Resolved, String> {
 /// A large thumbnail for a preview: full size (1280×720) when the video has
 /// one, else the 320×180 one.
 pub async fn thumbnail_large(id: String) -> Option<Vec<u8>> {
-    let valid = id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if !valid {
+    if !is_id(&id) {
         return None;
     }
     for name in ["maxresdefault", "mqdefault"] {
         let out = tokio::time::timeout(
             Duration::from_secs(15),
-            Command::new("curl")
+            async_command("curl")
                 .args(["--silent", "--fail", "--max-time", "10"])
                 .arg(format!("https://i.ytimg.com/vi/{id}/{name}.jpg"))
                 .stdin(Stdio::null())
@@ -326,13 +344,12 @@ pub async fn thumbnail_large(id: String) -> Option<Vec<u8>> {
 
 /// A search result's thumbnail (a 320×180 JPEG) from YouTube's image server.
 pub async fn thumbnail(id: String) -> Option<Vec<u8>> {
-    let valid = id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-    if !valid {
+    if !is_id(&id) {
         return None;
     }
     let out = tokio::time::timeout(
         Duration::from_secs(15),
-        Command::new("curl")
+        async_command("curl")
             .args(["--silent", "--fail", "--max-time", "10"])
             .arg(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
             .stdin(Stdio::null())
@@ -358,7 +375,7 @@ pub async fn download(url: &str) -> Result<Option<PathBuf>, String> {
         }
     }
     let cfg = crate::config::get();
-    if let Some(err) = preflight(&cfg) {
+    if let Some(err) = preflight() {
         return Err(err);
     }
 
@@ -369,69 +386,50 @@ pub async fn download(url: &str) -> Result<Option<PathBuf>, String> {
     // Partial files and the thumbnail are staged here and only moved into the
     // library once the download succeeds, so a failure leaves no stray
     // `.webp` next to the music.
-    let staging = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
-        .join(".cache/lavanda/downloading");
+    let staging = crate::system::cache_dir().join("downloading");
     let home = format!("home:{}", dest.display());
     let temp = format!("temp:{}", staging.display());
-
-    // YouTube now and then refuses a stream with HTTP 403. A fresh attempt
-    // fetches new stream URLs and almost always works, so retry a few times.
-    const ATTEMPTS: u32 = 3;
-    let mut attempt = 1;
-    let out = loop {
-        // `--print after_move:filepath` reports the post-conversion path, but
-        // it lands on stderr alongside the logs, so both streams are captured
-        // and the path is picked out opportunistically. Losing it is not fatal.
-        let out = tokio::time::timeout(
-            DOWNLOAD_TIMEOUT,
-            Command::new(&cfg.yt_dlp_path)
-                .args([
-                    "-x",
-                    // Plain stereo audio: everything ends up as stereo
-                    // `yt_dlp_format` anyway, and YouTube's surround streams
-                    // are 3× larger.
-                    "-f",
-                    "bestaudio[audio_channels<=2]/bestaudio",
-                    "--audio-format",
-                    &cfg.yt_dlp_format,
-                    "--audio-quality",
-                    &cfg.yt_dlp_quality,
-                    "--embed-thumbnail",
-                    "--add-metadata",
-                    "--no-playlist",
-                    "--no-warnings",
-                    "--ignore-config",
-                    "--no-progress",
-                    "--print",
-                    "after_move:%(filepath)s",
-                    "-P",
-                    &home,
-                    "-P",
-                    &temp,
-                    "-o",
-                    &cfg.yt_dlp_output,
-                ])
-                .arg(url)
-                .stdin(Stdio::null())
-                .output(),
-        )
-        .await
-        .map_err(|_| "download timed out after 15 minutes".to_string())?
-        .map_err(|e| format!("could not run yt-dlp: {e}"))?;
-
-        let refused = String::from_utf8_lossy(&out.stderr).contains("HTTP Error 403");
-        if out.status.success() || !refused || attempt == ATTEMPTS {
-            break out;
-        }
-        attempt += 1;
+    // Plain stereo: YouTube's surround streams are 3x larger. And as M4A the
+    // one that is that already, which nothing gets lost of by converting.
+    let stream = match cfg.yt_dlp_format.as_str() {
+        "m4a" => "bestaudio[ext=m4a][audio_channels<=2]/bestaudio[audio_channels<=2]/bestaudio",
+        _ => "bestaudio[audio_channels<=2]/bestaudio",
     };
 
+    let out = fetch_with(
+        &cfg,
+        &[
+            "-x",
+            "-f",
+            stream,
+            "--audio-format",
+            &cfg.yt_dlp_format,
+            "--audio-quality",
+            &cfg.yt_dlp_quality,
+            "--embed-thumbnail",
+            "--add-metadata",
+            "--no-playlist",
+            "--no-warnings",
+            "--ignore-config",
+            "--no-progress",
+            // The path after conversion. It lands on stderr alongside the
+            // logs, so both streams are captured and the path is picked
+            // out opportunistically. Losing it is not fatal.
+            "--print",
+            "after_move:%(filepath)s",
+            "-P",
+            &home,
+            "-P",
+            &temp,
+            "-o",
+            &cfg.yt_dlp_output,
+            url,
+        ],
+        false,
+    )
+    .await?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-
-    if !out.status.success() {
-        return Err(clean_error(&stderr, &stdout));
-    }
 
     // Recover the reported filepath: last line that actually exists on disk.
     let reported = format!("{stderr}\n{stdout}")
@@ -447,6 +445,50 @@ pub async fn download(url: &str) -> Result<Option<PathBuf>, String> {
     Ok(reported)
 }
 
+/// Runs yt-dlp to download something. YouTube now and then refuses a stream
+/// with HTTP 403. A fresh attempt fetches new stream URLs and almost always
+/// works, so it is tried a few times. `droppable`: it stops when nobody
+/// waits for it any more.
+async fn fetch_with(cfg: &Config, args: &[&str], droppable: bool) -> Result<std::process::Output, String> {
+    const ATTEMPTS: u32 = 3;
+    let mut attempt = 1;
+    loop {
+        // (On Windows it would answer in the letters of the computer's language.)
+        let run = async_command(&cfg.yt_dlp_path).args(["--encoding", "utf-8"]).args(args).stdin(Stdio::null()).kill_on_drop(droppable).output();
+        let out = tokio::time::timeout(DOWNLOAD_TIMEOUT, run)
+            .await
+            .map_err(|_| "download timed out after 15 minutes".to_string())?
+            .map_err(|e| format!("could not run yt-dlp: {e}"))?;
+        if out.status.success() {
+            return Ok(out);
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.contains("HTTP Error 403") || attempt == ATTEMPTS {
+            return Err(clean_error(&stderr, &String::from_utf8_lossy(&out.stdout)));
+        }
+        attempt += 1;
+    }
+}
+
+/// Only the sound of a video, into a folder of its own, to be played right
+/// away: as YouTube has it, without converting it.
+pub async fn sound(id: &str, folder: &std::path::Path) -> Result<PathBuf, String> {
+    let cfg = crate::config::get();
+    if let Some(err) = preflight() {
+        return Err(err);
+    }
+    let name = folder.join("song.%(ext)s").display().to_string();
+    let link = format!("https://www.youtube.com/watch?v={id}");
+    let args = ["-x", "-f", "bestaudio[ext=m4a][audio_channels<=2]/bestaudio[audio_channels<=2]/bestaudio", "--audio-format", "m4a", "--no-playlist", "--no-warnings", "--ignore-config", "--no-progress", "-o", &name, &link];
+    fetch_with(&cfg, &args, true).await?;
+    Some(folder.join("song.m4a")).filter(|f| f.is_file()).ok_or_else(|| "the sound didn't arrive".to_string())
+}
+
+/// What YouTube plays after a video: its "mix" of songs that go with it.
+pub async fn mix(id: &str) -> Result<Vec<YtResult>, String> {
+    read_link(&format!("https://www.youtube.com/watch?v={id}&list=RD{id}"), Some(25)).await.map(|r| r.items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,7 +498,9 @@ mod tests {
         let offline = "ERROR: [youtube] abcdefghijk: Unable to download API page: [Errno -3] Temporary failure in name resolution (caused by TransportError('x')); please report this issue on https://github.com";
         assert_eq!(plain_error(offline), "No connection to YouTube");
         assert_eq!(plain_error("ERROR: [youtube] abcdefghijk: Private video. Sign in if you've been granted access"), "Private video. Sign in if you've been granted access");
-        assert_eq!(plain_error("ERROR: [youtube] abcdefghijk: Sign in to confirm you're not a bot. Use --cookies-from-browser or --cookies"), "Sign in to confirm you're not a bot.");
+        let robot = "ERROR: [youtube] abcdefghijk: Sign in to confirm you’re not a bot. This helps protect our community. Use --cookies-from-browser or --cookies for the authentication.";
+        assert_eq!(plain_error(robot), REFUSED);
+        assert_eq!(clean_error(&format!("WARNING: [youtube] No title found in player responses\n{robot}"), ""), REFUSED);
         assert_eq!(plain_error("ERROR: Unsupported URL: https://example.com"), "Unsupported URL: https://example.com");
     }
 

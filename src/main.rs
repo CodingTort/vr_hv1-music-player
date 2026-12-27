@@ -1,5 +1,8 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod audio;
+mod backup;
 mod bot_exchange;
 mod catalog;
 mod clock;
@@ -7,18 +10,34 @@ mod config;
 mod cover;
 mod defaults;
 mod deleted;
+mod discord;
+mod history;
+mod japanese;
 mod lang;
 mod library;
 mod locale;
+mod looks;
 mod lyrics;
+mod mixes;
+mod once;
 mod persist;
+mod phone;
 mod pictures;
 mod playlist_io;
+mod queue;
+mod releases;
+mod search;
 mod state;
+mod stream;
+mod system;
+mod tools;
 mod tray;
 mod ui;
+mod update;
 mod video;
 mod youtube;
+
+use ui::theme;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LICENSE: &str = include_str!("../LICENSE");
@@ -33,8 +52,9 @@ fn main() -> iced::Result {
             }
             "--about" => {
                 println!("{} {VERSION}", audio::mpris::APP_NAME);
-                println!("Native Linux music player with synced lyrics, furigana and romaji,");
-                println!("and YouTube downloads. A fork of lavanda (github.com/sheep-farm/lavanda).");
+                println!("Music player for Linux, Windows and macOS: synced lyrics with furigana,");
+                println!("romaji and translation, YouTube, and your library on your phone.");
+                println!("A fork of lavanda (github.com/sheep-farm/lavanda).");
                 println!();
                 println!("Repository : https://github.com/CodingTort/vr_hv1-music-player");
                 println!("License    : MIT");
@@ -46,7 +66,7 @@ fn main() -> iced::Result {
             }
             "--help" | "-h" => {
                 println!("{} {VERSION}", audio::mpris::APP_NAME);
-                println!("Native Linux music player with synced lyrics.");
+                println!("Music player with synced lyrics, for Linux, Windows and macOS.");
                 println!();
                 println!("USAGE:");
                 println!("    lavanda [OPTIONS]");
@@ -57,8 +77,7 @@ fn main() -> iced::Result {
                 println!("        --about      About this program");
                 println!("        --license    Print the MIT license");
                 println!();
-                println!("CONFIG:  ~/.config/lavanda/config.toml");
-                println!("STATE:   ~/.config/lavanda/state.toml");
+                println!("CONFIG:  {}", config::config_path().display());
                 std::process::exit(0);
             }
             unknown => {
@@ -72,9 +91,14 @@ fn main() -> iced::Result {
     // Covers are unpacked in big pieces of memory. glibc keeps such pieces for
     // later once it has seen a few; with a fixed limit it hands them back.
     // SAFETY: only sets a number, before there are other threads.
-    #[cfg(target_env = "gnu")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+    }
+
+    if !once::is_only() {
+        println!("The player is open already.");
+        return Ok(());
     }
 
     config::load();

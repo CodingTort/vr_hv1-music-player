@@ -32,7 +32,9 @@ impl<'a> Panes<'a> {
     /// every part keeps strictly to its place. `full`: only Now Playing.
     pub fn arranged(self, at: Arrangement, panel_width: Option<f32>, moving: bool, full: bool) -> Element<'a, Message> {
         let Panes { sidebar, sidebar_handle, page, panel_handle, panel, top_bar, player_bar, now_playing } = self;
-        let parts = vec![sidebar, sidebar_handle, page, panel_handle, panel, top_bar, player_bar, now_playing];
+        // The search bar comes first: a click that another part takes for
+        // itself has to reach it too, for it to let go of the keyboard.
+        let parts = vec![top_bar, sidebar, sidebar_handle, page, panel_handle, panel, player_bar, now_playing];
         let places = move |window| {
             let mut places = places(&at, panel_width, moving, window);
             if full {
@@ -90,17 +92,17 @@ fn places(at: &Arrangement, panel_width: Option<f32>, moving: bool, window: Size
         None => Place::hidden(at),
     };
     let mut places = vec![
+        place(area(GAP, GAP + down - up, right, GAP + down - up + TOP_BAR), rest),
         place(area(left - GAP - at.sidebar_width, top, left - GAP, bottom), rest),
         place(area(left - GAP, top, left, bottom), rest),
         place(page, page.intersection(&beside)),
         place(area(handle, top, handle + GAP, bottom), rest),
         place(panel, Some(beside)),
-        place(area(GAP, GAP + down - up, right, GAP + down - up + TOP_BAR), rest),
         place(player, Some(Rectangle::with_size(window))),
         place(area(GAP, GAP + down - up + height, right, height - GAP + down - up + height), rest),
     ];
     let halfway = |x: f32| x > 0.0 && x < 1.0;
-    places[4].again = halfway(side).then(|| other_side.position() - panel.position());
+    places[5].again = halfway(side).then(|| other_side.position() - panel.position());
     places[6].again = halfway(at.bar_top).then(|| other_end.position() - player.position());
     places
 }
@@ -109,8 +111,10 @@ fn places(at: &Arrangement, panel_width: Option<f32>, moving: bool, window: Size
 mod tests {
     use super::*;
 
-    const PAGE: usize = 2;
-    const PANEL: usize = 4;
+    const TOP: usize = 0;
+    const SIDEBAR: usize = 1;
+    const PAGE: usize = 3;
+    const PANEL: usize = 5;
     const PLAYER_BAR: usize = 6;
     const NOW_PLAYING: usize = 7;
     const WINDOW: Size = Size::new(1912.0, 1048.0);
@@ -128,10 +132,10 @@ mod tests {
             places.into_iter().map(|p| if p.is_seen() { p.at } else { Rectangle::default() }).collect()
         };
         let p = rest(&REST, Some(459.0), WINDOW);
-        assert_eq!(p[0], rect(8.0, 56.0, 232.0, 888.0));
+        assert_eq!(p[SIDEBAR], rect(8.0, 56.0, 232.0, 888.0));
         assert_eq!(p[PAGE], rect(248.0, 56.0, 1189.0, 888.0));
         assert_eq!(p[PANEL], rect(1445.0, 56.0, 459.0, 888.0));
-        assert_eq!(p[5], rect(8.0, 8.0, 1896.0, 40.0));
+        assert_eq!(p[TOP], rect(8.0, 8.0, 1896.0, 40.0));
         assert_eq!(p[PLAYER_BAR], rect(8.0, 952.0, 1896.0, 88.0));
         assert_eq!(p[NOW_PLAYING].width, 0.0);
 
@@ -142,15 +146,15 @@ mod tests {
 
         let p = rest(&Arrangement { panel_left: 1.0, bar_top: 1.0, edge: 1.0, ..REST }, Some(459.0), WINDOW);
         assert_eq!(p[PLAYER_BAR], rect(8.0, 8.0, 1896.0, 72.0));
-        assert_eq!(p[5], rect(8.0, 88.0, 1896.0, 40.0));
-        assert_eq!(p[0], rect(8.0, 136.0, 232.0, 904.0));
+        assert_eq!(p[TOP], rect(8.0, 88.0, 1896.0, 40.0));
+        assert_eq!(p[SIDEBAR], rect(8.0, 136.0, 232.0, 904.0));
         assert_eq!(p[PANEL], rect(248.0, 136.0, 459.0, 904.0));
         assert_eq!(p[PAGE], rect(715.0, 136.0, 1189.0, 904.0));
 
         // Hidden and closed: the page has it all.
         let p = rest(&Arrangement { sidebar: 0.0, panel: 0.0, ..REST }, Some(459.0), WINDOW);
         assert_eq!(p[PAGE], rect(8.0, 56.0, 1896.0, 888.0));
-        assert_eq!((p[0].width, p[PANEL].width), (0.0, 0.0));
+        assert_eq!((p[SIDEBAR].width, p[PANEL].width), (0.0, 0.0));
 
         // Too narrow for both: the panel is where the page was.
         let narrow = Size::new(700.0, 600.0);
@@ -162,7 +166,7 @@ mod tests {
 
     /// Everything that is drawn, copies included.
     fn drawn(at: &Arrangement, panel: Option<f32>) -> Vec<Rectangle> {
-        let parts = places(at, panel, true, WINDOW).into_iter().enumerate().filter(|(i, _)| ![1, 3].contains(i)).map(|(_, p)| p);
+        let parts = places(at, panel, true, WINDOW).into_iter().enumerate().filter(|(i, _)| ![2, 4].contains(i)).map(|(_, p)| p);
         parts.flat_map(|p| [Some(p.at), p.again.map(|by| p.at + by)].into_iter().flatten().filter_map(move |r| r.intersection(&p.within?))).collect()
     }
 

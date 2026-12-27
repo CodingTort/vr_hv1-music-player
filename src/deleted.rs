@@ -38,9 +38,7 @@ struct Index {
 }
 
 fn data_dir() -> PathBuf {
-    let xdg = std::env::var("XDG_DATA_HOME")
-        .unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())));
-    PathBuf::from(xdg).join("lavanda/deleted")
+    crate::system::data_dir().join("deleted")
 }
 
 fn index_path() -> PathBuf {
@@ -59,7 +57,7 @@ fn save_index(index: &Index) -> Result<(), String> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     let json = serde_json::to_string_pretty(index).map_err(|e| e.to_string())?;
-    std::fs::write(index_path(), json).map_err(|e| format!("could not write {}: {e}", index_path().display()))
+    crate::persist::write_atomic(&index_path(), &json).map_err(|e| format!("could not write {}: {e}", index_path().display()))
 }
 
 /// Renames, falling back to copy + remove when the paths are on different
