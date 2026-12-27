@@ -124,9 +124,10 @@ signed, as that costs money every year. On Windows choose **More info**, then **
 **For YouTube** the player needs yt-dlp, FFmpeg and Deno. If your computer doesn't have them, it offers to fetch them
 the first time (120 to 150 MB, only for the player). On Linux they can also come from your distribution.
 
-> How well tested is it? Linux is where the player is made and used every day. The Windows version has been run through
-> [Wine](https://www.winehq.org) from installing to playing videos, and passes the same automatic tests. The Mac version
-> is built from the same code but has had the least testing. Please [tell me](https://github.com/CodingTort/vr_hv1-music-player/issues)
+> How well tested is it? Linux is where the player is made and used every day. The Windows and the Mac version pass the
+> same automatic tests on real computers at GitHub, and were installed and tried there: playing, media keys, new songs,
+> searching YouTube, the terminal client. Videos have only been tried on Linux and in [Wine](https://www.winehq.org), and
+> the phone app in a browser of a phone's size. Please [tell me](https://github.com/CodingTort/vr_hv1-music-player/issues)
 > what doesn't work.
 
 > The program is called `lavanda` because it shares its settings and library with the original project. If you are coming

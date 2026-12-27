@@ -75,6 +75,7 @@ people miss in the big streaming apps, or wish were different there.
 
 - Lyrics for songs without an artist. For mixes of more than an hour it says that there are none, not that it failed.
 - Videos whose link is refused by YouTube are asked for again instead of staying black.
+- The buttons at the top of a page have room in a narrow window too.
 - `Ctrl+F` and `/` also work on the Now Playing page. After playing a search result, the shortcuts work at once.
 - `?` opens the list of shortcuts instead of the search, and the shortcuts work on German, Russian and other keyboards.
 - A song list stays where it was when you come back from the Now Playing page.

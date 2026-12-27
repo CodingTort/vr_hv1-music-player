@@ -176,30 +176,29 @@ fn header(app: &App) -> El<'_> {
         let same = songs.iter().all(|o| same_name(&o.artist, &s.artist));
         about = format!("{} · {about}", if same { &s.artist } else { "Various artists" });
     }
-    let more: El<'_> = match &app.page {
-        Page::Playlist(n) => icon_button(icons::MORE_HORIZ, 20.0, "More", Some(Message::OpenMenu(Menu::Playlist(n.clone())))),
-        Page::Mix(n) => icon_button(icons::MORE_HORIZ, 20.0, "More", Some(Message::OpenMenu(Menu::Mix(n.clone())))),
-        p @ (Page::Artist(_) | Page::Album(_) | Page::Genre(_)) => icon_button(icons::MORE_HORIZ, 20.0, "More", Some(Message::OpenMenu(Menu::Group(p.clone())))),
-        _ => space().into(),
+    let more = match &app.page {
+        Page::Playlist(n) => Some(Menu::Playlist(n.clone())),
+        Page::Mix(n) => Some(Menu::Mix(n.clone())),
+        p @ (Page::Artist(_) | Page::Album(_) | Page::Genre(_)) => Some(Menu::Group(p.clone())),
+        _ => None,
     };
-    let releases: El<'_> = match &app.page {
-        Page::Artist(n) if app.cfg.look_up && small => icon_button(icons::ALBUM, 20.0, "Everything they brought out", Some(Message::Go(Page::Releases(n.clone())))),
-        Page::Artist(n) if app.cfg.look_up => labelled(icons::ALBUM, "All releases", theme::secondary, Message::Go(Page::Releases(n.clone()))),
-        _ => space().into(),
-    };
-    let buttons: El<'_> = if songs.is_empty() {
-        more
-    } else {
-        row![
-            labelled(icons::PLAY_ARROW, "Play", theme::primary, Message::PlayFrom(app.page.clone(), None)),
-            labelled(icons::SHUFFLE, "Shuffle", theme::secondary, Message::ShufflePage(app.page.clone())),
-            releases,
-            more,
-        ]
-        .spacing(10)
-        .align_y(Center)
-        .into()
-    };
+    let mut buttons = row![].spacing(10).align_y(Center);
+    if !songs.is_empty() {
+        buttons = buttons.push(labelled(icons::PLAY_ARROW, "Play", theme::primary, Message::PlayFrom(app.page.clone(), None)));
+        // (It is in the menu too.)
+        if more.is_none() || app.page_width() >= 470.0 {
+            buttons = buttons.push(labelled(icons::SHUFFLE, "Shuffle", theme::secondary, Message::ShufflePage(app.page.clone())));
+        }
+        if let (Page::Artist(n), true) = (&app.page, app.cfg.look_up) {
+            let go = Message::Go(Page::Releases(n.clone()));
+            buttons = buttons.push(if app.page_width() < 640.0 {
+                icon_button(icons::ALBUM, 20.0, "Everything they brought out", Some(go))
+            } else {
+                labelled(icons::ALBUM, "All releases", theme::secondary, go)
+            });
+        }
+    }
+    buttons = buttons.push(more.map(|m| icon_button(icons::MORE_HORIZ, 20.0, "More", Some(Message::OpenMenu(m)))));
     let kind: El<'_> = if small { space().into() } else { quiet(kind, 12.5).into() };
     let text = column![kind, heading(name, if small { 22.0 } else { 34.0 }).width(Fill), quiet(about, 13.5), space().height(8), buttons].spacing(2).width(Fill);
     banner(app, picture, text.into())

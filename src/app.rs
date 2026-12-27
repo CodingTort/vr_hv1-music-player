@@ -1798,6 +1798,7 @@ impl App {
         self.listening.end();
         self.waiting = false;
         self.state = PlaybackState::Stopped;
+        self.queue.save_place(Duration::ZERO);
         self.tell(MprisUpdate::Status(PlaybackStatus::Stopped));
     }
 
