@@ -326,6 +326,8 @@ mod tests {
         assert!(!has_changed(&dir), "not scanned yet");
         scan_folder(&dir);
         assert!(!has_changed(&dir));
+        // (The clock that gives folders their time ticks every few milliseconds.)
+        std::thread::sleep(Duration::from_millis(50));
         file("Artist/Album/b.FLAC");
         assert!(has_changed(&dir));
         scan_folder(&dir);
