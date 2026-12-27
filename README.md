@@ -426,9 +426,9 @@ bot_data_dir = "~/src/YoutubeMusicDiscordBot/data"
 
 ## Desktop integration
 
-Media keys, the lock screen and the system's media controls work on all three systems. On Linux that is **MPRIS2**, so
-`playerctl`, Waybar and desktop widgets do too, and with your Omarchy theme the player changes its colours along with
-everything else.
+Media keys, the lock screen and the system's media controls work on all three systems (for the terminal player only on
+Linux). On Linux that is **MPRIS2**, so `playerctl`, Waybar and desktop widgets do too, and with your Omarchy theme the
+player changes its colours along with everything else.
 
 <details>
 <summary>Waybar and Hyprland</summary>
