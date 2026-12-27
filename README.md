@@ -487,6 +487,8 @@ What you listened to, your playlists and your likes never leave your computer, e
   your library goes on playing.
 - On Linux under Wayland only KDE Plasma lets the mini player stay above other windows, and a hidden window come back from
   the tray icon.
+- On a Mac whose headphones are a microphone too, macOS may ask whether the terminal may use the microphone. The player
+  never listens: choose **Don't Allow**, and the music plays all the same.
 - “Your listening” begins with version 3.0; earlier versions only counted plays.
 - iPhones don't let web pages change the volume: use the buttons. Phones don't start sound on their own, so the first song
   needs a tap.
