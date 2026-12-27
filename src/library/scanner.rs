@@ -32,8 +32,9 @@ fn is_audio(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| AUDIO_EXTENSIONS.contains(&e.to_lowercase().as_str()))
 }
 
+/// (Not `entry.metadata()`: a folder's list on Windows has old times in it.)
 fn changed_at(entry: &walkdir::DirEntry) -> Option<std::time::SystemTime> {
-    entry.metadata().ok()?.modified().ok()
+    std::fs::metadata(entry.path()).ok()?.modified().ok()
 }
 
 fn folder_times(dir: &Path) -> u64 {
