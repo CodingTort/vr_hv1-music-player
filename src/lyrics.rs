@@ -1004,7 +1004,8 @@ fn pick(candidates: Vec<Record>, secs: f64, title: &str, own: Option<&str>) -> O
 }
 
 /// GETs `{LRCLIB}/{endpoint}` with URL-encoded query parameters.
-/// `Ok(None)` means 404 (no such track).
+/// `Ok(None)` means 404 (no such track), or 400: it wants an artist, and a
+/// length of at most an hour.
 async fn lrclib_get(endpoint: &str, params: &[(&str, &str)]) -> Result<Option<String>, String> {
     let mut cmd = crate::system::async_command("curl");
     cmd.args(["--silent", "--show-error", "--max-time", "15"])
@@ -1024,7 +1025,7 @@ async fn lrclib_get(endpoint: &str, params: &[(&str, &str)]) -> Result<Option<St
     let (body, status) = stdout.rsplit_once('\n').unwrap_or(("", &stdout[..]));
     match status.trim() {
         "200" => Ok(Some(body.to_string())),
-        "404" => Ok(None),
+        "400" | "404" => Ok(None),
         code => Err(format!("LRCLIB answered HTTP {code}")),
     }
 }

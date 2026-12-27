@@ -114,7 +114,8 @@ Get the file for your system from the [releases page](https://github.com/CodingT
 | **Any Linux** | `….AppImage` | make it executable and start it |
 | | `…-linux.tar.gz` | unpack it and run `./install.sh` (to `~/.local`) |
 
-The Linux files work on systems from 2020 on (glibc 2.31: Ubuntu 20.04, Debian 11 and newer), under Wayland and X11.
+The Linux files work on systems from 2020 on (glibc 2.31: Ubuntu 20.04, Debian 11 and newer), under Wayland and X11. For
+ARM computers take those with `arm64` or `aarch64` in their names.
 
 **“Windows protected your PC”** or **“cannot be opened because the developer cannot be verified”**: the programs aren't
 signed, as that costs money every year. On Windows choose **More info**, then **Run anyway**. On a Mac, allow it once under

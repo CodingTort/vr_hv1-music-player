@@ -14,8 +14,8 @@ people miss in the big streaming apps, or wish were different there.
 **On more devices**
 - **Windows and macOS**, with an installer or as a folder, media keys, notifications and, on Windows, an icon beside the
   clock. The programs for YouTube are fetched by the player itself, if you agree.
-- **Linux packages** for Debian, Ubuntu, Fedora, openSUSE and Arch, an AppImage, and programs that run on systems from
-  2020 on (glibc 2.31) instead of only the newest.
+- **Linux packages** for Debian, Ubuntu, Fedora, openSUSE and Arch, an AppImage, all of them also for ARM, and programs
+  that run on systems from 2020 on (glibc 2.31) instead of only the newest.
 - **An app for your phone** (iPhone and Android), served by your own computer: library, search, playlists, lyrics,
   YouTube, songs kept on the phone, and a remote control for the computer. **Settings › Phone** shows a picture to scan.
 
@@ -73,6 +73,7 @@ people miss in the big streaming apps, or wish were different there.
 
 ### Fixed
 
+- Lyrics for songs without an artist. For mixes of more than an hour it says that there are none, not that it failed.
 - Videos whose link is refused by YouTube are asked for again instead of staying black.
 - `Ctrl+F` and `/` also work on the Now Playing page. After playing a search result, the shortcuts work at once.
 - `?` opens the list of shortcuts instead of the search, and the shortcuts work on German, Russian and other keyboards.
