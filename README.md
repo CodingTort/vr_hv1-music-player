@@ -125,10 +125,11 @@ signed, as that costs money every year. On Windows choose **More info**, then **
 the first time (120 to 150 MB, only for the player). On Linux they can also come from your distribution.
 
 > How well tested is it? Linux is where the player is made and used every day. The Windows and the Mac version pass the
-> same automatic tests on real computers at GitHub, and were installed and tried there: playing, media keys, new songs,
-> searching YouTube, the terminal client. Videos have only been tried on Linux and in [Wine](https://www.winehq.org), and
-> the phone app in a browser of a phone's size. Please [tell me](https://github.com/CodingTort/vr_hv1-music-player/issues)
-> what doesn't work.
+> same automatic tests on real computers at GitHub, and were installed and tried there: playing music files, media keys,
+> new songs, searching YouTube, the terminal client. Songs and videos from YouTube have only been played on Linux and in
+> [Wine](https://www.winehq.org), because YouTube refuses GitHub's computers. The phone app has been tried in a browser of
+> a phone's size, and the Linux files for ARM have only been through the automatic tests. Please
+> [tell me](https://github.com/CodingTort/vr_hv1-music-player/issues) what doesn't work.
 
 > The program is called `lavanda` because it shares its settings and library with the original project. If you are coming
 > from lavanda, your library, playlists and settings carry over.
